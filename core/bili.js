@@ -12,11 +12,13 @@ const { TextDecoder } = require('util');
 const biliApi = require('./bili_api');
 
 const PROJECT_ROOT = path.resolve(__dirname, '..');
-const DOWNLOADS_DIR = path.join(PROJECT_ROOT, 'downloads');
+const DEFAULT_DOWNLOADS_DIR = path.join(PROJECT_ROOT, 'downloads');
+const DOWNLOADS_DIR = DEFAULT_DOWNLOADS_DIR;
 const LOGS_DIR = path.join(PROJECT_ROOT, 'logs');
 const PUBLIC_DIR = path.join(PROJECT_ROOT, 'public');
 const TOOLS_DIR = path.join(PROJECT_ROOT, 'tools');
 const SESSION_PATH = biliApi.SESSION_PATH;
+const SETTINGS_PATH = path.join(PROJECT_ROOT, 'bili-settings.json');
 
 const SERVICE_NAME = 'local-bili-dl';
 const HOST = '127.0.0.1';
@@ -304,9 +306,142 @@ async function getFfprobeInfo() {
   };
 }
 
+function readSettings() {
+  try {
+    const raw = fs.readFileSync(SETTINGS_PATH, 'utf8');
+    const parsed = JSON.parse(raw);
+    const dir = parsed && typeof parsed.downloadDir === 'string' ? parsed.downloadDir.trim() : '';
+    if (dir && !dir.includes('\0') && path.isAbsolute(dir)) {
+      const resolved = path.resolve(dir);
+      const isDefault = resolved.toLowerCase() === DEFAULT_DOWNLOADS_DIR.toLowerCase();
+      return {
+        downloadDir: resolved,
+        defaultDownloadDir: DEFAULT_DOWNLOADS_DIR,
+        isCustom: !isDefault,
+      };
+    }
+  } catch (_) {
+    // Missing or invalid settings file falls back to default.
+  }
+  return {
+    downloadDir: DEFAULT_DOWNLOADS_DIR,
+    defaultDownloadDir: DEFAULT_DOWNLOADS_DIR,
+    isCustom: false,
+  };
+}
+
+function getDownloadsDir() {
+  return readSettings().downloadDir;
+}
+
+function saveDownloadDir(rawPath) {
+  if (rawPath === null || rawPath === undefined || (typeof rawPath === 'string' && !rawPath.trim())) {
+    try {
+      fs.unlinkSync(SETTINGS_PATH);
+    } catch (error) {
+      if (error && error.code !== 'ENOENT') throw error;
+    }
+    return {
+      downloadDir: DEFAULT_DOWNLOADS_DIR,
+      defaultDownloadDir: DEFAULT_DOWNLOADS_DIR,
+      isCustom: false,
+    };
+  }
+  if (typeof rawPath !== 'string') {
+    const err = new Error('下载路径必须是字符串');
+    err.code = 'INVALID_PATH';
+    throw err;
+  }
+  const trimmed = rawPath.trim();
+  if (trimmed.includes('\0')) {
+    const err = new Error('下载路径包含非法字符');
+    err.code = 'INVALID_PATH';
+    throw err;
+  }
+  if (!path.isAbsolute(trimmed)) {
+    const err = new Error('请输入完整的绝对路径（例如 D:\\Videos 或 /Users/...）');
+    err.code = 'INVALID_PATH';
+    throw err;
+  }
+  const resolved = path.resolve(trimmed);
+  try {
+    const stat = fs.statSync(resolved);
+    if (!stat.isDirectory()) {
+      const err = new Error('指定路径已存在且不是文件夹');
+      err.code = 'INVALID_PATH';
+      throw err;
+    }
+  } catch (error) {
+    if (error && error.code === 'INVALID_PATH') throw error;
+    try {
+      fs.mkdirSync(resolved, { recursive: true });
+    } catch (mkErr) {
+      const err = new Error(`无法创建目标文件夹：${cleanOneLine(mkErr.message || String(mkErr))}`);
+      err.code = 'INVALID_PATH';
+      throw err;
+    }
+  }
+
+  const isDefault = resolved.toLowerCase() === DEFAULT_DOWNLOADS_DIR.toLowerCase();
+  if (isDefault) {
+    try { fs.unlinkSync(SETTINGS_PATH); } catch (_) { /* ignore */ }
+  } else {
+    const payload = { downloadDir: resolved, updatedAt: nowIso() };
+    fs.writeFileSync(SETTINGS_PATH, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+  }
+  return {
+    downloadDir: resolved,
+    defaultDownloadDir: DEFAULT_DOWNLOADS_DIR,
+    isCustom: !isDefault,
+  };
+}
+
+async function pickDownloadDirectory() {
+  const current = getDownloadsDir();
+  if (process.platform === 'win32') {
+    const psScript = [
+      '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;',
+      'Add-Type -AssemblyName System.Windows.Forms;',
+      '$owner = New-Object System.Windows.Forms.Form;',
+      '$owner.TopMost = $true;',
+      '$dlg = New-Object System.Windows.Forms.FolderBrowserDialog;',
+      '$dlg.Description = "选择 B 站视频下载保存目录";',
+      '$dlg.ShowNewFolderButton = $true;',
+      'if ($env:BILI_INITIAL_DIR -and (Test-Path -LiteralPath $env:BILI_INITIAL_DIR)) { $dlg.SelectedPath = $env:BILI_INITIAL_DIR }',
+      '$res = $dlg.ShowDialog($owner);',
+      '$owner.Dispose();',
+      'if ($res -eq [System.Windows.Forms.DialogResult]::OK -and $dlg.SelectedPath) { Write-Output $dlg.SelectedPath }',
+    ].join(' ');
+    const run = await spawnCapture(
+      'powershell.exe',
+      ['-NoProfile', '-STA', '-Command', psScript],
+      { timeoutMs: 180000, env: { ...process.env, BILI_INITIAL_DIR: current } },
+    );
+    if (run.error) throw new Error(`无法打开文件夹选择器：${cleanOneLine(run.error.message)}`);
+    const picked = (run.stdout || '').trim();
+    if (!picked) return { canceled: true, path: null };
+    return { canceled: false, path: path.resolve(picked) };
+  }
+  if (process.platform === 'darwin') {
+    const run = await spawnCapture(
+      'osascript',
+      ['-e', 'POSIX path of (choose folder with prompt "选择 B 站视频下载保存目录")'],
+      { timeoutMs: 180000 },
+    );
+    if (run.code !== 0) return { canceled: true, path: null };
+    const picked = (run.stdout || '').trim();
+    if (!picked) return { canceled: true, path: null };
+    return { canceled: false, path: path.resolve(picked) };
+  }
+  const err = new Error('当前系统请直接手动输入完整文件夹路径');
+  err.code = 'UNSUPPORTED_PLATFORM';
+  throw err;
+}
+
 async function getEnvironmentInfo() {
   const [ffmpeg, ffprobe] = await Promise.all([getFfmpegInfo(), getFfprobeInfo()]);
   const session = biliApi.getSessionStatus();
+  const settings = readSettings();
   const nodeVersion = process.version.replace(/^v/i, '');
   const nodeMeetsMin = compareVersions(nodeVersion, MIN_NODE_VERSION) >= 0;
 
@@ -327,6 +462,9 @@ async function getEnvironmentInfo() {
     },
     ffmpeg,
     ffprobe,
+    downloadDir: settings.downloadDir,
+    defaultDownloadDir: settings.defaultDownloadDir,
+    isCustomDownloadDir: settings.isCustom,
     session: {
       exists: session.exists,
       updatedAt: session.updatedAt,
@@ -656,6 +794,14 @@ function killProcessTree(pid) {
   }
 }
 
+function isPathWithinRoot(targetPath, rootPath, allowRoot) {
+  const relative = path.relative(rootPath, targetPath);
+  const inside = relative !== '' && relative !== '..'
+    && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+  const isRoot = targetPath.toLowerCase() === rootPath.toLowerCase();
+  return { ok: inside || (allowRoot && isRoot), isRoot };
+}
+
 async function resolveDownloadPath(inputPath, options = {}) {
   const { allowRoot = false, mustExist = true } = options;
   if (typeof inputPath !== 'string' || !inputPath.trim()) {
@@ -669,15 +815,28 @@ async function resolveDownloadPath(inputPath, options = {}) {
     throw error;
   }
 
-  const root = path.resolve(DOWNLOADS_DIR);
-  const candidate = path.resolve(root, inputPath);
-  const relative = path.relative(root, candidate);
-  const inside = relative !== '' && relative !== '..'
-    && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
-  const isRoot = candidate.toLowerCase() === root.toLowerCase();
+  const activeRoot = path.resolve(getDownloadsDir());
+  const defaultRoot = path.resolve(DEFAULT_DOWNLOADS_DIR);
+  const roots = activeRoot.toLowerCase() === defaultRoot.toLowerCase()
+    ? [activeRoot]
+    : [activeRoot, defaultRoot];
 
-  if (!inside && !(allowRoot && isRoot)) {
-    const error = new Error('目标必须位于 downloads/ 目录内');
+  let matchedRoot = null;
+  let candidate = null;
+  let isRoot = false;
+  for (const root of roots) {
+    const resolved = path.resolve(root, inputPath);
+    const check = isPathWithinRoot(resolved, root, allowRoot);
+    if (check.ok) {
+      matchedRoot = root;
+      candidate = resolved;
+      isRoot = check.isRoot;
+      break;
+    }
+  }
+
+  if (!matchedRoot) {
+    const error = new Error('目标必须位于已配置的下载目录内');
     error.code = 'PATH_OUTSIDE_DOWNLOADS';
     throw error;
   }
@@ -694,14 +853,11 @@ async function resolveDownloadPath(inputPath, options = {}) {
   }
 
   try {
-    const realRoot = await fsp.realpath(root);
+    const realRoot = await fsp.realpath(matchedRoot);
     const realCandidate = stat ? await fsp.realpath(candidate) : candidate;
-    const realRelative = path.relative(realRoot, realCandidate);
-    const realInside = realRelative !== '' && realRelative !== '..'
-      && !realRelative.startsWith(`..${path.sep}`) && !path.isAbsolute(realRelative);
-    const realIsRoot = realCandidate.toLowerCase() === realRoot.toLowerCase();
-    if (!realInside && !(allowRoot && realIsRoot)) {
-      const error = new Error('目标的真实路径位于 downloads/ 目录外');
+    const realCheck = isPathWithinRoot(realCandidate, realRoot, allowRoot);
+    if (!realCheck.ok) {
+      const error = new Error('目标的真实路径位于下载目录外');
       error.code = 'PATH_OUTSIDE_DOWNLOADS';
       throw error;
     }
@@ -714,7 +870,7 @@ async function resolveDownloadPath(inputPath, options = {}) {
     }
   }
 
-  return { path: candidate, stat, isRoot, root };
+  return { path: candidate, stat, isRoot, root: matchedRoot };
 }
 
 function formatMb(bytes) {
@@ -960,15 +1116,16 @@ function runDownloadTask(request, hooks = {}) {
       const safeTitle = sanitizeFileName(videoInfo.title, bvid, 90);
       const folderName = `${safeTitle} [${videoInfo.bvid}]`;
 
+      const downloadsRoot = getDownloadsDir();
       const videosDir = isMultiPage
-        ? path.join(DOWNLOADS_DIR, ARCHIVE_CATEGORIES.videos, folderName)
-        : path.join(DOWNLOADS_DIR, ARCHIVE_CATEGORIES.videos);
+        ? path.join(downloadsRoot, ARCHIVE_CATEGORIES.videos, folderName)
+        : path.join(downloadsRoot, ARCHIVE_CATEGORIES.videos);
       const danmakuDir = isMultiPage
-        ? path.join(DOWNLOADS_DIR, ARCHIVE_CATEGORIES.danmaku, folderName)
-        : path.join(DOWNLOADS_DIR, ARCHIVE_CATEGORIES.danmaku);
+        ? path.join(downloadsRoot, ARCHIVE_CATEGORIES.danmaku, folderName)
+        : path.join(downloadsRoot, ARCHIVE_CATEGORIES.danmaku);
       const subtitlesDir = isMultiPage
-        ? path.join(DOWNLOADS_DIR, ARCHIVE_CATEGORIES.subtitles, folderName)
-        : path.join(DOWNLOADS_DIR, ARCHIVE_CATEGORIES.subtitles);
+        ? path.join(downloadsRoot, ARCHIVE_CATEGORIES.subtitles, folderName)
+        : path.join(downloadsRoot, ARCHIVE_CATEGORIES.subtitles);
 
       await fsp.mkdir(tempDir, { recursive: true });
       await fsp.mkdir(videosDir, { recursive: true });
@@ -1058,7 +1215,7 @@ function runDownloadTask(request, hooks = {}) {
 
         await moveFileSafe(tempOutMp4, finalMp4Path);
         producedMp4Paths.push(finalMp4Path);
-        emitLog('stdout', `${pagePrefix}视频已归档：${path.relative(PROJECT_ROOT, finalMp4Path)}`);
+        emitLog('stdout', `${pagePrefix}视频已归档：${finalMp4Path}`);
 
         if (options.danmaku) {
           try {
@@ -1067,7 +1224,7 @@ function runDownloadTask(request, hooks = {}) {
             await fsp.mkdir(danmakuDir, { recursive: true });
             const xmlPath = path.join(danmakuDir, `${baseName}${suffix}.xml`);
             await fsp.writeFile(xmlPath, xmlText, 'utf8');
-            emitLog('stdout', `${pagePrefix}弹幕已归档：${path.relative(PROJECT_ROOT, xmlPath)}`);
+            emitLog('stdout', `${pagePrefix}弹幕已归档：${xmlPath}`);
           } catch (dmErr) {
             if (controller.signal.aborted) throw dmErr;
             emitLog('stderr', `${pagePrefix}弹幕下载跳过：${cleanOneLine(dmErr.message || String(dmErr))}`);
@@ -1088,7 +1245,7 @@ function runDownloadTask(request, hooks = {}) {
                 const safeLan = sanitizeFileName(sub.lan, 'sub', 24);
                 const srtPath = path.join(subtitlesDir, `${baseName}${suffix}.${safeLan}.srt`);
                 await fsp.writeFile(srtPath, srtText, 'utf8');
-                emitLog('stdout', `${pagePrefix}字幕已归档：${path.relative(PROJECT_ROOT, srtPath)}`);
+                emitLog('stdout', `${pagePrefix}字幕已归档：${srtPath}`);
               }
             }
           } catch (subErr) {
@@ -1188,11 +1345,13 @@ function runDownloadTask(request, hooks = {}) {
 
 module.exports = {
   PROJECT_ROOT,
+  DEFAULT_DOWNLOADS_DIR,
   DOWNLOADS_DIR,
   LOGS_DIR,
   PUBLIC_DIR,
   TOOLS_DIR,
   SESSION_PATH,
+  SETTINGS_PATH,
   SERVICE_NAME,
   HOST,
   PORT,
@@ -1201,6 +1360,10 @@ module.exports = {
   MIN_FFMPEG_VERSION,
   ARCHIVE_CATEGORIES,
   QUALITY_PRESETS,
+  readSettings,
+  getDownloadsDir,
+  saveDownloadDir,
+  pickDownloadDirectory,
   getEnvironmentInfo,
   getFfmpegInfo,
   getFfprobeInfo,

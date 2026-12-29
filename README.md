@@ -76,7 +76,10 @@ node cli.js download BV1xxxxxxxxx --danmaku --subtitle --verbose
 | 方法与路径 | 说明 |
 | --- | --- |
 | `GET /api/health` | 健康检查，返回服务名、PID、端口 |
-| `GET /api/env` | 返回 Node.js、FFmpeg、ffprobe 版本路径及脱敏后的登录状态（`loggedIn`） |
+| `GET /api/env` | 返回 Node.js、FFmpeg、ffprobe 版本路径、当前保存目录及脱敏后的登录状态（`loggedIn`） |
+| `GET /api/settings` | 查询当前下载保存目录设置 |
+| `POST /api/settings/download-dir` | 保存自定义下载目录（传空字符串恢复默认 `downloads/`，写入本地 `bili-settings.json`） |
+| `POST /api/settings/pick-dir` | 调用系统原生文件夹选择弹窗（Windows / macOS） |
 | `POST /api/auth/qrcode` | 申请 B 站网页登录二维码，返回 `{ url, qrcodeKey }` |
 | `GET /api/auth/qrcode/poll?qrcodeKey=...` | 轮询扫码状态（`waiting` / `scanned` / `expired` / `confirmed`），成功后写入 `bili-session.json`，不回传 Cookie |
 | `POST /api/auth/logout` | 退出登录并删除本地 `bili-session.json` |

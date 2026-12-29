@@ -625,9 +625,11 @@ async function handleOpenFolder(body) {
     const filePath = job.files.map((file) => file && file.path).find((candidate) => (
       typeof candidate === 'string' && fs.existsSync(candidate)
     ));
+    const activeDownloadsDir = bili.getDownloadsDir();
     try {
+      fs.mkdirSync(activeDownloadsDir, { recursive: true });
       targetInfo = await bili.resolveDownloadPath(
-        filePath || bili.DOWNLOADS_DIR,
+        filePath || activeDownloadsDir,
         { allowRoot: !filePath, mustExist: true },
       );
     } catch (error) {
@@ -721,6 +723,37 @@ async function handleRequest(req, res) {
     bili.logout();
     log('INFO', '已退出 B 站登录并清除本地会话文件');
     sendJson(res, 200, { ok: true, loggedIn: false });
+    return;
+  }
+
+  if (pathname === '/api/settings') {
+    if (req.method !== 'GET') return methodNotAllowed(res, ['GET']);
+    sendJson(res, 200, { ok: true, ...bili.readSettings() });
+    return;
+  }
+
+  if (pathname === '/api/settings/download-dir') {
+    if (req.method !== 'POST') return methodNotAllowed(res, ['POST']);
+    const body = await readJsonBody(req, 16 * 1024);
+    try {
+      const saved = bili.saveDownloadDir(body.downloadDir);
+      log('INFO', `下载目录已更新：isCustom=${saved.isCustom}`);
+      sendJson(res, 200, { ok: true, ...saved });
+    } catch (error) {
+      sendError(res, 400, error.code || 'INVALID_PATH', bili.cleanOneLine(error.message || String(error)));
+    }
+    return;
+  }
+
+  if (pathname === '/api/settings/pick-dir') {
+    if (req.method !== 'POST') return methodNotAllowed(res, ['POST']);
+    try {
+      const picked = await bili.pickDownloadDirectory();
+      sendJson(res, 200, { ok: true, ...picked });
+    } catch (error) {
+      const status = error.code === 'UNSUPPORTED_PLATFORM' ? 400 : 500;
+      sendError(res, status, error.code || 'PICK_FAILED', bili.cleanOneLine(error.message || String(error)));
+    }
     return;
   }
 

@@ -2,8 +2,9 @@
 /downloads/
 /logs/
 
-# Local credentials and session artifacts
+# Local credentials, settings, and session artifacts
 bili-session.json
+bili-settings.json
 BBDown.config
 BBDown.data
 BBDown.data.*

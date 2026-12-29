@@ -42,6 +42,7 @@
     qrKey: null,
     qrPollTimer: null,
     qrPolling: false,
+    dirModalOpen: false,
   };
 
   /* -------------------------------------------------------
@@ -109,9 +110,9 @@
 
   function archiveCategory(filePath) {
     const norm = String(filePath || '').replace(/\\/g, '/').toLowerCase();
-    if (norm.includes('/downloads/videos/')) return 'videos/';
-    if (norm.includes('/downloads/danmaku/')) return 'danmaku/';
-    if (norm.includes('/downloads/subtitles/')) return 'subtitles/';
+    if (norm.includes('/videos/')) return 'videos/';
+    if (norm.includes('/danmaku/')) return 'danmaku/';
+    if (norm.includes('/subtitles/')) return 'subtitles/';
     return null;
   }
 
@@ -312,6 +313,7 @@
     addEnvRow(dl, 'FFmpeg 路径', str(ff.path, '未找到'));
     addEnvRow(dl, 'ffprobe', fp.available ? `${str(fp.version, '未知')}（可用）` : '不可用', false);
     addEnvRow(dl, 'ffprobe 路径', str(fp.path, '未找到'));
+    addEnvRow(dl, '下载保存目录', str(env.downloadDir, 'downloads/'));
     addEnvRow(
       dl,
       '登录会话',
@@ -320,6 +322,7 @@
         : '未登录（游客模式仅可下载部分低画质）',
       false,
     );
+    syncDownloadDirDisplay(env);
 
     if (env.loggedIn !== true) {
       loginAlert.hidden = false;
@@ -1121,6 +1124,100 @@
   }
 
   /* -------------------------------------------------------
+     Download Directory Settings Modal
+     ------------------------------------------------------- */
+  function syncDownloadDirDisplay(env) {
+    const el = $('download-dir-display');
+    const footer = $('footer-archive-path');
+    const dir = env && env.downloadDir ? String(env.downloadDir) : '';
+    const isCustom = Boolean(env && env.isCustomDownloadDir);
+    if (el) {
+      el.textContent = isCustom && dir ? dir : 'downloads/（默认）';
+      el.title = dir || 'downloads/';
+    }
+    if (footer) {
+      const prefix = isCustom && dir ? `${dir.replace(/[\\/]+$/, '')}/` : 'downloads/';
+      footer.replaceChildren(
+        document.createTextNode('归档路径：'),
+        makeEl('span', 'mono', `${prefix}videos/`),
+        document.createTextNode(' · '),
+        makeEl('span', 'mono', `${prefix}danmaku/`),
+        document.createTextNode(' · '),
+        makeEl('span', 'mono', `${prefix}subtitles/`),
+      );
+    }
+  }
+
+  function setDirFeedback(message, tone = '') {
+    const el = $('dir-feedback');
+    if (!el) return;
+    el.textContent = message || '';
+    el.className = 'form-feedback';
+    if (tone === 'error') el.classList.add('is-error');
+    else if (tone === 'ok') el.classList.add('is-ok');
+  }
+
+  function openDirModal() {
+    store.dirModalOpen = true;
+    $('dir-modal').hidden = false;
+    setDirFeedback('');
+    const input = $('dir-path-input');
+    input.value = store.env && store.env.downloadDir ? store.env.downloadDir : '';
+    input.focus();
+    input.select();
+  }
+
+  function closeDirModal() {
+    store.dirModalOpen = false;
+    $('dir-modal').hidden = true;
+    setDirFeedback('');
+  }
+
+  async function saveDownloadDirSetting(dirValue) {
+    $('dir-save-btn').disabled = true;
+    $('dir-reset-btn').disabled = true;
+    setDirFeedback('正在保存…');
+    try {
+      const data = await requestJson('/api/settings/download-dir', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ downloadDir: dirValue }),
+      });
+      if (store.env) {
+        store.env.downloadDir = data.downloadDir;
+        store.env.isCustomDownloadDir = data.isCustom;
+      }
+      syncDownloadDirDisplay({ downloadDir: data.downloadDir, isCustomDownloadDir: data.isCustom });
+      toast(data.isCustom ? `保存目录已更新：${data.downloadDir}` : '已恢复默认保存目录（downloads/）');
+      closeDirModal();
+      await refreshEnv();
+    } catch (err) {
+      setDirFeedback(`保存失败：${err.message}`, 'error');
+    } finally {
+      $('dir-save-btn').disabled = false;
+      $('dir-reset-btn').disabled = false;
+    }
+  }
+
+  async function pickDownloadDir() {
+    $('dir-pick-btn').disabled = true;
+    setDirFeedback('正在打开系统文件夹选择窗口…');
+    try {
+      const data = await requestJson('/api/settings/pick-dir', { method: 'POST' });
+      if (data.canceled || !data.path) {
+        setDirFeedback('');
+        return;
+      }
+      $('dir-path-input').value = data.path;
+      setDirFeedback('已选中目录，点击「保存路径」生效', 'ok');
+    } catch (err) {
+      setDirFeedback(`无法打开选择器：${err.message}`, 'error');
+    } finally {
+      $('dir-pick-btn').disabled = false;
+    }
+  }
+
+  /* -------------------------------------------------------
      Event Wiring & Boot
      ------------------------------------------------------- */
   $('auth-btn').addEventListener('click', () => openAuthModal(false));
@@ -1133,8 +1230,28 @@
   $('qr-modal').addEventListener('click', (ev) => {
     if (ev.target === $('qr-modal')) closeAuthModal();
   });
+
+  $('change-dir-btn').addEventListener('click', openDirModal);
+  $('dir-close').addEventListener('click', closeDirModal);
+  $('dir-cancel-btn').addEventListener('click', closeDirModal);
+  $('dir-pick-btn').addEventListener('click', pickDownloadDir);
+  $('dir-save-btn').addEventListener('click', () => saveDownloadDirSetting($('dir-path-input').value));
+  $('dir-reset-btn').addEventListener('click', () => saveDownloadDirSetting(''));
+  $('dir-path-input').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      saveDownloadDirSetting($('dir-path-input').value);
+    }
+  });
+  $('dir-modal').addEventListener('click', (ev) => {
+    if (ev.target === $('dir-modal')) closeDirModal();
+  });
+
   document.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape' && store.qrModalOpen) closeAuthModal();
+    if (ev.key === 'Escape') {
+      if (store.qrModalOpen) closeAuthModal();
+      if (store.dirModalOpen) closeDirModal();
+    }
   });
 
   $('refresh-env').addEventListener('click', refreshEnv);

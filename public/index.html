@@ -201,6 +201,14 @@
                 </span>
                 <span class="switch" aria-hidden="true"></span>
               </label>
+
+              <div class="option-row dir-row">
+                <div class="dir-info">
+                  <span class="option-name">保存目录</span>
+                  <span id="download-dir-display" class="dir-value mono" title="默认：downloads/">downloads/</span>
+                </div>
+                <button type="button" id="change-dir-btn" class="btn btn-xs btn-ghost">更改</button>
+              </div>
             </div>
 
             <div class="composer-footer">
@@ -317,7 +325,7 @@
   </main>
 
   <footer class="app-footer">
-    <span>归档路径：<span class="mono">downloads/videos/</span> · <span class="mono">downloads/danmaku/</span> · <span class="mono">downloads/subtitles/</span></span>
+    <span id="footer-archive-path">归档路径：<span class="mono">downloads/videos/</span> · <span class="mono">downloads/danmaku/</span> · <span class="mono">downloads/subtitles/</span></span>
     <span>登录凭据仅存于本地 <span class="mono">bili-session.json</span>，接口不回传 Cookie；请勿外传。</span>
   </footer>
 
@@ -355,6 +363,38 @@
           <div class="modal-actions">
             <button type="button" id="qr-refresh-btn" class="btn btn-sm">刷新二维码</button>
             <button type="button" id="qr-cancel-btn" class="btn btn-sm btn-ghost">关闭</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Download Directory Modal -->
+  <div id="dir-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="dir-modal-title" hidden>
+    <div class="modal-dialog modal-dialog-wide">
+      <div class="modal-head">
+        <h2 id="dir-modal-title" class="modal-title">设置下载保存目录</h2>
+        <button type="button" id="dir-close" class="modal-close" aria-label="关闭弹窗">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 6 6 18"/>
+            <path d="m6 6 12 12"/>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="dir-modal-body">
+          <p class="qr-hint">视频、弹幕、字幕将自动归档到所选目录下的 <span class="mono">videos/</span>、<span class="mono">danmaku/</span>、<span class="mono">subtitles/</span> 子文件夹。设置仅存于本机 <span class="mono">bili-settings.json</span>。</p>
+          <div class="dir-input-row">
+            <input id="dir-path-input" type="text" class="url-input" autocomplete="off" spellcheck="false" placeholder="输入完整文件夹路径，例如 D:\Videos\Bili">
+            <button type="button" id="dir-pick-btn" class="btn btn-sm">浏览文件夹…</button>
+          </div>
+          <div id="dir-feedback" class="form-feedback" role="status" aria-live="polite"></div>
+          <div class="modal-actions dir-modal-actions">
+            <button type="button" id="dir-reset-btn" class="btn btn-sm btn-ghost">恢复默认（./downloads）</button>
+            <div class="modal-actions-right">
+              <button type="button" id="dir-cancel-btn" class="btn btn-sm btn-ghost">取消</button>
+              <button type="button" id="dir-save-btn" class="btn btn-sm btn-primary">保存路径</button>
+            </div>
           </div>
         </div>
       </div>

@@ -1475,6 +1475,59 @@ body {
   flex-wrap: wrap;
 }
 
+.dir-row {
+  cursor: default;
+}
+
+.dir-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.dir-value {
+  font-size: 11px;
+  color: var(--fg-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modal-dialog-wide {
+  max-width: 500px;
+}
+
+.dir-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.dir-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dir-input-row .url-input {
+  padding-right: 12px;
+  flex: 1 1 auto;
+}
+
+.dir-modal-actions {
+  justify-content: space-between;
+  width: 100%;
+  padding-top: 4px;
+}
+
+.modal-actions-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

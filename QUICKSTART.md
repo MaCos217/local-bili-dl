@@ -44,9 +44,8 @@ node server.js
 2. 按需选择 **清晰度偏好**（默认最高 / 4K / 1080P60 / 1080P 高码率 / 1080P / 720P / 480P），以及 **全部选集 / 分 P**、**弹幕（XML）**、**字幕（SRT）**。
 3. 点击 **「加入下载队列」**，右侧实时终端会输出下载与 FFmpeg 混流进度，完成后自动运行 `ffprobe` 校验音画双流并展示详细参数。
 4. 产物自动按类别归档（重名时自动追加 ` (1)` 编号，绝不覆盖已有文件）：
-   - 视频：`downloads/videos/`
-   - 弹幕：`downloads/danmaku/`
-   - 字幕：`downloads/subtitles/`
+   - 默认保存在项目目录下的 `downloads/videos/`、`downloads/danmaku/`、`downloads/subtitles/`；
+   - 如需改存到其他位置，在左侧 **「保存目录」** 点击 **「更改」**，可弹出系统文件夹选择窗口或直接输入完整路径（配置仅存于本地 `bili-settings.json`，随时可一键恢复默认）。
 
 也可以直接使用命令行：
 
