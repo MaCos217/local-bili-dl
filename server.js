@@ -214,7 +214,7 @@ function startJob(job) {
     error: null,
     cancelRequested: false,
   });
-  log('INFO', `[job ${job.id}] start input=${job.normalized} pages=${job.options.allPages ? 'all' : '1'} danmaku=${job.options.danmaku} subtitle=${job.options.subtitle}`);
+  log('INFO', `[job ${job.id}] start input=${job.normalized} quality=${job.options.quality || 'default'} pages=${job.options.allPages ? 'all' : '1'} danmaku=${job.options.danmaku} subtitle=${job.options.subtitle}`);
 
   let handle;
   try {
@@ -416,6 +416,11 @@ function validateJobPayload(body) {
       throw new HttpError(400, 'INVALID_OPTION', `${key} 必须是布尔值`);
     }
   }
+  if (body.quality !== undefined) {
+    if (typeof body.quality !== 'string' || !Object.prototype.hasOwnProperty.call(bili.QUALITY_PRESETS, body.quality.trim())) {
+      throw new HttpError(400, 'INVALID_OPTION', 'quality 必须是受支持的画质档位');
+    }
+  }
   const validation = bili.validateInput(body.input);
   if (!validation.ok) {
     throw new HttpError(400, 'INVALID_INPUT', validation.message);
@@ -552,16 +557,26 @@ async function serveStatic(req, res, pathname) {
 
 function openExplorerWindow(targetInfo) {
   return new Promise((resolve, reject) => {
-    if (process.platform !== 'win32') {
-      const error = new Error('打开资源管理器仅支持 Windows');
+    let cmd;
+    let args;
+    if (process.platform === 'win32') {
+      cmd = 'explorer.exe';
+      args = targetInfo.stat.isFile() ? ['/select,', targetInfo.path] : [targetInfo.path];
+    } else if (process.platform === 'darwin') {
+      cmd = 'open';
+      args = targetInfo.stat.isFile() ? ['-R', targetInfo.path] : [targetInfo.path];
+    } else if (process.platform === 'linux') {
+      cmd = 'xdg-open';
+      args = [targetInfo.stat.isFile() ? path.dirname(targetInfo.path) : targetInfo.path];
+    } else {
+      const error = new Error('当前操作系统不支持自动打开文件管理器');
       error.code = 'UNSUPPORTED_PLATFORM';
       reject(error);
       return;
     }
-    const args = targetInfo.stat.isFile() ? ['/select,', targetInfo.path] : [targetInfo.path];
     let child;
     try {
-      child = spawn('explorer.exe', args, {
+      child = spawn(cmd, args, {
         shell: false,
         detached: true,
         stdio: 'ignore',
@@ -665,6 +680,47 @@ async function handleRequest(req, res) {
     if (req.method !== 'GET') return methodNotAllowed(res, ['GET']);
     const envInfo = await bili.getEnvironmentInfo();
     sendJson(res, 200, { ok: true, ...envInfo });
+    return;
+  }
+
+  if (pathname === '/api/auth/qrcode') {
+    if (req.method !== 'POST') return methodNotAllowed(res, ['POST']);
+    try {
+      const qr = await bili.generateLoginQrCode();
+      sendJson(res, 200, { ok: true, url: qr.url, qrcodeKey: qr.qrcodeKey });
+    } catch (error) {
+      sendError(res, 502, 'AUTH_QRCODE_FAILED', bili.cleanOneLine(error.message || String(error)));
+    }
+    return;
+  }
+
+  if (pathname === '/api/auth/qrcode/poll') {
+    if (req.method !== 'GET') return methodNotAllowed(res, ['GET']);
+    const qrcodeKey = url.searchParams.get('qrcodeKey') || url.searchParams.get('qrcode_key') || '';
+    if (!qrcodeKey.trim()) {
+      sendError(res, 400, 'MISSING_QRCODE_KEY', '缺少 qrcodeKey 参数');
+      return;
+    }
+    try {
+      const result = await bili.pollLoginQrCode(qrcodeKey.trim());
+      sendJson(res, 200, {
+        ok: true,
+        status: result.status,
+        code: result.code,
+        loggedIn: result.loggedIn === true,
+        message: result.message,
+      });
+    } catch (error) {
+      sendError(res, 502, 'AUTH_POLL_FAILED', bili.cleanOneLine(error.message || String(error)));
+    }
+    return;
+  }
+
+  if (pathname === '/api/auth/logout') {
+    if (req.method !== 'POST') return methodNotAllowed(res, ['POST']);
+    bili.logout();
+    log('INFO', '已退出 B 站登录并清除本地会话文件');
+    sendJson(res, 200, { ok: true, loggedIn: false });
     return;
   }
 
@@ -782,11 +838,15 @@ function beginShutdown(signal) {
 function emergencyCleanup() {
   try {
     if (currentJob && currentJob.pid) {
-      spawnSync('taskkill.exe', ['/PID', String(currentJob.pid), '/T', '/F'], {
-        shell: false,
-        windowsHide: true,
-        stdio: 'ignore',
-      });
+      if (process.platform === 'win32') {
+        spawnSync('taskkill.exe', ['/PID', String(currentJob.pid), '/T', '/F'], {
+          shell: false,
+          windowsHide: true,
+          stdio: 'ignore',
+        });
+      } else {
+        process.kill(currentJob.pid, 'SIGTERM');
+      }
     }
   } catch (_) {
     // Best effort on a fatal error path.

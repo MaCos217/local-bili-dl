@@ -11,6 +11,15 @@
     failed: '失败',
     canceled: '已取消',
   });
+  const QUALITY_LABELS = Object.freeze({
+    default: '默认最高',
+    '4k': '4K 超清',
+    '1080p60': '1080P60',
+    '1080p_high': '1080P 高码率',
+    '1080p': '1080P 高清',
+    '720p': '720P 高清',
+    '480p': '480P 清晰',
+  });
   const BVID_PATTERN = /^BV1[1-9A-HJ-NP-Za-km-z]{9}$/;
   const LOG_CAP = 1500;
 
@@ -29,6 +38,10 @@
     autoScroll: true,
     refreshingJobs: false,
     toastTimer: null,
+    qrModalOpen: false,
+    qrKey: null,
+    qrPollTimer: null,
+    qrPolling: false,
   };
 
   /* -------------------------------------------------------
@@ -216,6 +229,19 @@
     dl.append(wrap);
   }
 
+  function syncAuthButton(loggedIn) {
+    const btn = $('auth-btn');
+    const label = $('auth-btn-label');
+    if (!btn || !label) return;
+    if (loggedIn === true) {
+      btn.classList.add('is-logged-in');
+      label.textContent = '已登录（切换/退出）';
+    } else {
+      btn.classList.remove('is-logged-in');
+      label.textContent = '扫码登录';
+    }
+  }
+
   function renderEnvironment(env, isOffline = false) {
     store.env = env || null;
     const bar = $('telemetry-bar');
@@ -227,13 +253,13 @@
     const envAlert = $('env-alert');
 
     if (isOffline) {
+      syncAuthButton(false);
       bar.append(
         makeTelemetryItem('服务', '离线', 'err'),
-        makeTelemetryItem('BBDownNext', '—', 'cancel'),
+        makeTelemetryItem('Node.js', '—', 'cancel'),
         makeTelemetryItem('FFmpeg', '—', 'cancel'),
         makeTelemetryItem('ffprobe', '—', 'cancel'),
-        makeTelemetryItem('BBDown.config', '—', 'cancel'),
-        makeTelemetryItem('BBDown.data', '—', 'cancel'),
+        makeTelemetryItem('登录状态', '—', 'cancel'),
       );
       addEnvRow(dl, '连接状态', '本地服务离线，无法访问 /api/env', false);
       loginAlert.hidden = true;
@@ -242,23 +268,20 @@
     }
 
     if (!env) {
+      syncAuthButton(false);
       bar.append(makeTelemetryItem('环境状态', '读取失败', 'err'));
       addEnvRow(dl, '状态', '读取失败', false);
       loginAlert.hidden = true;
       return;
     }
 
-    const bb = env.bbdown || {};
+    const node = env.node || {};
     const ff = env.ffmpeg || {};
     const fp = env.ffprobe || {};
-    const cfg = env.config || {};
-    const cred = env.credentials || {};
-    const node = env.node || {};
+    const session = env.session || {};
 
-    const bbDot = bb.available ? 'ok' : (bb.installed ? 'warn' : 'err');
-    const bbVal = bb.available
-      ? `v${str(bb.version, '?').replace(/^v/i, '')}`
-      : (bb.installed ? '不可执行' : '未找到');
+    const nodeDot = node.meetsMinimum !== false ? 'ok' : 'warn';
+    const nodeVal = str(node.version, '未知');
 
     const ffDot = ff.available && ff.meetsMinimum ? 'ok' : (ff.available ? 'warn' : 'err');
     const ffVal = ff.available
@@ -268,58 +291,47 @@
     const fpDot = fp.available ? 'ok' : 'err';
     const fpVal = fp.available ? str(fp.version, '可用') : '不可用';
 
-    const cfgDot = cfg.exists ? 'ok' : 'err';
-    const cfgVal = cfg.exists ? '就绪' : '缺失';
-
     const loginDot = env.loggedIn === true ? 'ok' : 'warn';
-    const loginVal = env.loggedIn === true ? '已检测到凭据' : '未登录';
+    const loginVal = env.loggedIn === true ? '已登录' : '未登录';
+    syncAuthButton(env.loggedIn === true);
 
     bar.append(
-      makeTelemetryItem('BBDownNext', bbVal, bbDot),
+      makeTelemetryItem('Node.js', nodeVal, nodeDot),
       makeTelemetryItem('FFmpeg', ffVal, ffDot),
       makeTelemetryItem('ffprobe', fpVal, fpDot),
-      makeTelemetryItem('BBDown.config', cfgVal, cfgDot),
-      makeTelemetryItem('BBDown.data', loginVal, loginDot),
+      makeTelemetryItem('登录状态', loginVal, loginDot),
     );
-    if (env.wslDistro) {
-      bar.append(makeTelemetryItem('WSL', env.wslDistro, env.wslError ? 'warn' : 'cyan'));
-    }
-
-    const bbDetail = bb.available
-      ? `${str(bb.name, 'BBDownNext')} ${str(bb.version, '未知')}（可执行）`
-      : (bb.installed
-        ? `${str(bb.name, 'BBDownNext')} ${str(bb.version, '未知')}（已安装但不可执行）`
-        : '未找到 BBDownNext');
 
     const ffDetail = ff.available
       ? `${str(ff.version, '未知')}（${ff.meetsMinimum ? '满足 ≥ 5.0' : '低于 5.0 要求'}）`
       : '不可用';
 
-    addEnvRow(dl, '运行时', `${str(env.runtime, 'wsl2')}${env.wslDistro ? ` · ${env.wslDistro}` : ''}${env.wslVersion ? ` (WSL${env.wslVersion})` : ''}`);
-    addEnvRow(dl, 'BBDownNext', bbDetail, false);
-    addEnvRow(dl, 'BBDown 路径', str(bb.path, '未找到'));
+    addEnvRow(dl, '运行时', `${str(env.runtime, 'node-native')} · ${str(env.platform, '')}/${str(env.arch, '')}`);
+    addEnvRow(dl, 'Node.js', `${nodeVal}${node.meetsMinimum !== false ? '（满足 ≥ 18.0）' : '（低于 18.0）'}`, false);
     addEnvRow(dl, 'FFmpeg', ffDetail, false);
-    addEnvRow(dl, 'FFmpeg 路径', str(ff.path, '未知'));
+    addEnvRow(dl, 'FFmpeg 路径', str(ff.path, '未找到'));
     addEnvRow(dl, 'ffprobe', fp.available ? `${str(fp.version, '未知')}（可用）` : '不可用', false);
-    addEnvRow(dl, 'BBDown.config', cfg.exists ? str(cfg.path, '存在') : '缺失');
-    addEnvRow(dl, '登录凭据', env.loggedIn === true ? '已检测到 BBDown.data（仅检查存在）' : '未检测到登录凭据', false);
-    addEnvRow(dl, '凭据路径', str(cred.path, '未知'));
-    if (node.version) addEnvRow(dl, 'Node.js', node.version);
+    addEnvRow(dl, 'ffprobe 路径', str(fp.path, '未找到'));
+    addEnvRow(
+      dl,
+      '登录会话',
+      env.loggedIn === true
+        ? `已登录（${str(session.fileName, 'bili-session.json')}${session.updatedAt ? ` · 更新于 ${formatTimestamp(session.updatedAt)}` : ''}）`
+        : '未登录（游客模式仅可下载部分低画质）',
+      false,
+    );
 
     if (env.loggedIn !== true) {
       loginAlert.hidden = false;
-      $('login-alert-text').textContent = `未检测到登录凭据。${str(env.loginHint, '请在 WSL2 中手动执行一次 BBDown login 扫码登录')}。请勿外传 BBDown.data。`;
+      $('login-alert-text').textContent = `当前未登录 B 站账号。${str(env.loginHint, '点击右上角「扫码登录」即可获取高清晰度与字幕')}。`;
     } else {
       loginAlert.hidden = true;
     }
 
     const issues = [];
-    if (env.wslError) issues.push(`WSL2 运行时异常：${env.wslError}`);
-    if (bb.installed && !bb.available) issues.push(`BBDownNext 当前不可执行：${str(bb.error, '未知原因')}`);
-    else if (!bb.installed) issues.push(str(bb.error, '未找到 BBDownNext'));
+    if (node.meetsMinimum === false) issues.push(`Node.js 版本过低：${nodeVal}（需要 ≥ 18.0）`);
     if (!ff.available || !ff.meetsMinimum) issues.push(`FFmpeg 不可用或低于 5.0：${str(ff.error, str(ff.version, '未知'))}`);
     if (!fp.available) issues.push(`ffprobe 不可用：${str(fp.error, '未知')}`);
-    if (!cfg.exists) issues.push('缺少 BBDown.config');
 
     if (issues.length > 0) {
       envAlert.hidden = false;
@@ -450,9 +462,12 @@
 
       const tags = makeEl('div', 'job-tags');
       const opts = job.options || {};
+      if (opts.quality && opts.quality !== 'default' && QUALITY_LABELS[opts.quality]) {
+        tags.append(makeEl('span', 'tag tag-quality', QUALITY_LABELS[opts.quality]));
+      }
       tags.append(makeEl('span', 'tag', opts.allPages ? '全部选集 / 分P' : '仅第 1 P'));
-      if (opts.danmaku) tags.append(makeEl('span', 'tag', '弹幕 XML+ASS'));
-      if (opts.subtitle) tags.append(makeEl('span', 'tag', '字幕含 AI'));
+      if (opts.danmaku) tags.append(makeEl('span', 'tag', '弹幕 XML'));
+      if (opts.subtitle) tags.append(makeEl('span', 'tag', '字幕 SRT'));
       if (Array.isArray(job.files) && job.files.length > 0) {
         tags.append(makeEl('span', 'tag tag-files', `${job.files.length} 个产物`));
       }
@@ -530,7 +545,7 @@
 
     if (!job) {
       pre.className = 'console-pre is-empty';
-      pre.textContent = '在左侧任务队列中选择一项，实时终端将在此输出 BBDownNext 与 FFmpeg 日志。';
+      pre.textContent = '在左侧任务队列中选择一项，实时终端将在此输出下载与 FFmpeg 混流日志。';
       $('copy-log').disabled = true;
       return;
     }
@@ -613,7 +628,7 @@
       if (job.status === 'queued' || job.status === 'running') {
         empty.append(
           makeEl('p', 'empty-title', '等待任务结束'),
-          makeEl('p', 'empty-desc', '下载归档完成后将自动调用 Windows ffprobe 进行音画双流校验。'),
+          makeEl('p', 'empty-desc', '下载归档完成后将自动调用本机 ffprobe 进行音画双流校验。'),
         );
       } else {
         empty.append(
@@ -863,6 +878,7 @@
 
     const payload = {
       input: raw,
+      quality: $('opt-quality').value || 'default',
       allPages: $('opt-all-pages').checked,
       danmaku: $('opt-danmaku').checked,
       subtitle: $('opt-subtitle').checked,
@@ -977,8 +993,150 @@
   }
 
   /* -------------------------------------------------------
+     QR Code Login Modal
+     ------------------------------------------------------- */
+  function stopQrPolling() {
+    if (store.qrPollTimer) {
+      clearTimeout(store.qrPollTimer);
+      store.qrPollTimer = null;
+    }
+    store.qrPolling = false;
+  }
+
+  function setQrStatus(text, tone = '', dotClass = 'cyan pulse') {
+    const pill = $('qr-status');
+    const dot = pill.querySelector('.dot');
+    const label = $('qr-status-text');
+    pill.className = `qr-status-pill${tone ? ` is-${tone}` : ''}`;
+    if (dot) dot.className = `dot ${dotClass}`;
+    if (label) label.textContent = text;
+  }
+
+  function closeAuthModal() {
+    stopQrPolling();
+    store.qrModalOpen = false;
+    store.qrKey = null;
+    $('qr-modal').hidden = true;
+  }
+
+  async function pollQrOnce() {
+    if (!store.qrModalOpen || !store.qrKey || store.qrPolling) return;
+    store.qrPolling = true;
+    const activeKey = store.qrKey;
+    try {
+      const data = await requestJson(`/api/auth/qrcode/poll?qrcodeKey=${encodeURIComponent(activeKey)}`);
+      if (!store.qrModalOpen || store.qrKey !== activeKey) return;
+
+      if (data.status === 'waiting') {
+        setQrStatus(str(data.message, '请使用哔哩哔哩 App 扫码'), '', 'cyan pulse');
+        store.qrPollTimer = setTimeout(pollQrOnce, 1500);
+      } else if (data.status === 'scanned') {
+        setQrStatus(str(data.message, '已扫码，请在手机上点击确认登录'), 'warn', 'warn pulse');
+        store.qrPollTimer = setTimeout(pollQrOnce, 1500);
+      } else if (data.status === 'expired') {
+        setQrStatus(str(data.message, '二维码已过期，请点击刷新'), 'err', 'err');
+        stopQrPolling();
+      } else if (data.status === 'confirmed' || data.loggedIn === true) {
+        setQrStatus('登录成功，正在刷新状态…', 'ok', 'ok');
+        stopQrPolling();
+        toast('B 站账号登录成功');
+        await refreshEnv();
+        setTimeout(() => {
+          if (store.qrModalOpen) closeAuthModal();
+        }, 650);
+      } else {
+        setQrStatus(str(data.message, '扫码状态异常，请刷新重试'), 'err', 'err');
+        stopQrPolling();
+      }
+    } catch (err) {
+      if (!store.qrModalOpen || store.qrKey !== activeKey) return;
+      setQrStatus(`轮询失败：${err.message}`, 'err', 'err');
+      store.qrPollTimer = setTimeout(pollQrOnce, 2500);
+    } finally {
+      store.qrPolling = false;
+    }
+  }
+
+  async function startQrScan() {
+    stopQrPolling();
+    store.qrKey = null;
+    $('qr-logged-in-panel').hidden = true;
+    $('qr-scan-panel').hidden = false;
+    const stage = $('qr-stage');
+    stage.className = 'qr-stage is-loading';
+    stage.textContent = '正在获取二维码…';
+    setQrStatus('正在获取二维码…', '', 'cyan pulse');
+    $('qr-refresh-btn').disabled = true;
+
+    try {
+      const data = await requestJson('/api/auth/qrcode', { method: 'POST' });
+      if (!store.qrModalOpen) return;
+      if (!window.BiliQR || typeof window.BiliQR.toSvg !== 'function') {
+        throw new Error('二维码渲染模块未加载');
+      }
+      store.qrKey = data.qrcodeKey;
+      stage.className = 'qr-stage';
+      stage.innerHTML = window.BiliQR.toSvg(data.url, { margin: 4 });
+      setQrStatus('请使用哔哩哔哩 App 扫码', '', 'cyan pulse');
+      store.qrPollTimer = setTimeout(pollQrOnce, 1500);
+    } catch (err) {
+      if (!store.qrModalOpen) return;
+      stage.className = 'qr-stage is-error';
+      stage.textContent = '二维码获取失败';
+      setQrStatus(`获取失败：${err.message}`, 'err', 'err');
+    } finally {
+      $('qr-refresh-btn').disabled = false;
+    }
+  }
+
+  function openAuthModal(forceScan = false) {
+    store.qrModalOpen = true;
+    $('qr-modal').hidden = false;
+    const isLoggedIn = Boolean(store.env && store.env.loggedIn === true);
+    if (isLoggedIn && !forceScan) {
+      stopQrPolling();
+      $('qr-scan-panel').hidden = true;
+      $('qr-logged-in-panel').hidden = false;
+      const updatedAt = store.env && store.env.session && store.env.session.updatedAt;
+      $('qr-session-meta').textContent = updatedAt
+        ? `会话保存在本机 bili-session.json（更新于 ${formatTimestamp(updatedAt)}）。`
+        : '会话保存在本机 bili-session.json，可用于获取高清晰度与字幕。';
+    } else {
+      startQrScan();
+    }
+  }
+
+  async function handleLogout() {
+    $('qr-logout-btn').disabled = true;
+    try {
+      await requestJson('/api/auth/logout', { method: 'POST' });
+      toast('已退出登录并清除本地会话');
+      closeAuthModal();
+      await refreshEnv();
+    } catch (err) {
+      toast(`退出失败：${err.message}`, true);
+    } finally {
+      $('qr-logout-btn').disabled = false;
+    }
+  }
+
+  /* -------------------------------------------------------
      Event Wiring & Boot
      ------------------------------------------------------- */
+  $('auth-btn').addEventListener('click', () => openAuthModal(false));
+  $('alert-login-btn').addEventListener('click', () => openAuthModal(true));
+  $('qr-close').addEventListener('click', closeAuthModal);
+  $('qr-cancel-btn').addEventListener('click', closeAuthModal);
+  $('qr-refresh-btn').addEventListener('click', startQrScan);
+  $('qr-switch-account').addEventListener('click', startQrScan);
+  $('qr-logout-btn').addEventListener('click', handleLogout);
+  $('qr-modal').addEventListener('click', (ev) => {
+    if (ev.target === $('qr-modal')) closeAuthModal();
+  });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && store.qrModalOpen) closeAuthModal();
+  });
+
   $('refresh-env').addEventListener('click', refreshEnv);
   $('toggle-drawer').addEventListener('click', toggleDrawer);
   $('retry-offline').addEventListener('click', () => boot());

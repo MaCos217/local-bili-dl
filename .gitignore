@@ -2,7 +2,8 @@
 /downloads/
 /logs/
 
-# Local BBDown configuration and every possible credential artifact
+# Local credentials and session artifacts
+bili-session.json
 BBDown.config
 BBDown.data
 BBDown.data.*

@@ -2,32 +2,48 @@
 
 const fs = require('fs');
 const fsp = fs.promises;
+const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
+const { Readable } = require('stream');
+const { pipeline } = require('stream/promises');
 const { TextDecoder } = require('util');
+const biliApi = require('./bili_api');
 
 const PROJECT_ROOT = path.resolve(__dirname, '..');
 const DOWNLOADS_DIR = path.join(PROJECT_ROOT, 'downloads');
 const LOGS_DIR = path.join(PROJECT_ROOT, 'logs');
-const CONFIG_PATH = path.join(PROJECT_ROOT, 'BBDown.config');
 const PUBLIC_DIR = path.join(PROJECT_ROOT, 'public');
-const WSL_BRIDGE_PATH = path.join(PROJECT_ROOT, 'core', 'wsl_bridge.py');
+const TOOLS_DIR = path.join(PROJECT_ROOT, 'tools');
+const SESSION_PATH = biliApi.SESSION_PATH;
 
 const SERVICE_NAME = 'local-bili-dl';
 const HOST = '127.0.0.1';
 const PORT = 3460;
-const LOGIN_HINT = '请在 WSL2 中手动执行一次 BBDown login 扫码登录';
+const LOGIN_HINT = '请点击页面右上角「扫码登录」登录 B 站账号，以获取高清晰度与字幕';
 
+const MIN_NODE_VERSION = '18.0.0';
 const MIN_FFMPEG_VERSION = '5.0.0';
 const MAX_LINE_LENGTH = 4000;
 const MAX_LOG_TEXT = 256 * 1024;
 const BVID_RE = /^BV1[1-9A-HJ-NP-Za-km-z]{9}$/;
 const JOB_ID_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/;
+
 const ARCHIVE_CATEGORIES = Object.freeze({
   videos: 'videos',
   danmaku: 'danmaku',
   subtitles: 'subtitles',
+});
+
+const QUALITY_PRESETS = Object.freeze({
+  default: '默认最高（杜比 / HDR / 8K / 4K）',
+  '4k': '4K 超清优先',
+  '1080p60': '1080P 高帧率优先',
+  '1080p_high': '1080P 高码率优先',
+  '1080p': '1080P 高清优先',
+  '720p': '720P 高清优先',
+  '480p': '480P 清晰优先',
 });
 
 function nowIso() {
@@ -62,20 +78,20 @@ function decodeBytes(input) {
       return new TextDecoder('utf-16be').decode(buf.subarray(2));
     }
   } catch (_) {
-    // Fall through to the encoding probes below.
+    // Fall through to encoding probes below.
   }
 
   try {
     return new TextDecoder('utf-8', { fatal: true }).decode(buf);
   } catch (_) {
-    // Windows console output is commonly GBK/GB18030 when redirected.
+    // Windows console output may be GBK/GB18030.
   }
 
   for (const encoding of ['gb18030', 'gbk']) {
     try {
       return new TextDecoder(encoding).decode(buf);
     } catch (_) {
-      // Try the next decoder.
+      // Try next decoder.
     }
   }
   return buf.toString('utf8');
@@ -108,36 +124,25 @@ function isFile(filePath) {
   }
 }
 
-function findOnPath(name) {
-  const pathValue = process.env.PATH || '';
-  for (const dir of pathValue.split(path.delimiter)) {
+function findInDirs(dirs, names) {
+  for (const dir of dirs) {
     if (!dir) continue;
-    const candidate = path.join(dir.replace(/^"|"$/g, ''), name);
-    if (isFile(candidate)) return path.resolve(candidate);
+    const cleanDir = dir.replace(/^"|"$/g, '');
+    for (const name of names) {
+      const candidate = path.join(cleanDir, name);
+      if (isFile(candidate)) return path.resolve(candidate);
+    }
   }
   return null;
 }
 
-function findExecutable(name) {
-  if (process.platform === 'win32') {
-    return findOnPath(`${name}.exe`) || findOnPath(name);
-  }
-  return findOnPath(name);
-}
-
-function toWslPath(inputPath) {
-  if (typeof inputPath !== 'string' || !inputPath) {
-    throw new Error('toWslPath 需要非空路径');
-  }
-  if (inputPath.startsWith('/')) return inputPath.replace(/\/+$/, '') || '/';
-  const absolute = path.win32.resolve(inputPath);
-  const parsed = path.win32.parse(absolute);
-  if (parsed.root && /^[A-Za-z]:\\?$/.test(parsed.root)) {
-    const drive = parsed.root[0].toLowerCase();
-    const rest = absolute.slice(2).replace(/\\/g, '/');
-    return `/mnt/${drive}${rest.startsWith('/') ? rest : `/${rest}`}`;
-  }
-  return absolute.replace(/\\/g, '/');
+function findBinary(name) {
+  const names = process.platform === 'win32' ? [`${name}.exe`, name] : [name];
+  const localDirs = [TOOLS_DIR, path.join(TOOLS_DIR, 'bin')];
+  const localHit = findInDirs(localDirs, names);
+  if (localHit) return localHit;
+  const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  return findInDirs(pathDirs, names);
 }
 
 function normalizeJobId(value) {
@@ -155,8 +160,8 @@ function spawnCapture(command, args, options = {}) {
 
   return new Promise((resolve) => {
     let child;
-    let stdout = [];
-    let stderr = [];
+    const stdout = [];
+    const stderr = [];
     let stdoutBytes = 0;
     let stderrBytes = 0;
     let timedOut = false;
@@ -232,236 +237,104 @@ function summarizeProcessFailure(run) {
   const text = [run.stderr, run.stdout].filter(Boolean).join('\n').trim();
   if (!text) return run.timedOut ? '执行超时' : `退出码 ${run.code}`;
   const lines = stripAnsi(text).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-  const important = lines.filter((line) => /exception|error|错误|失败|blocked|拦截|0x[0-9a-f]+/i.test(line));
+  const important = lines.filter((line) => /exception|error|错误|失败|invalid|no such/i.test(line));
   const picked = (important.length ? important : lines).slice(0, 3).join(' | ');
   return cleanOneLine(picked, 800);
 }
 
-function parseBridgePayload(run) {
-  const text = String(run && run.stdout ? run.stdout : '').trim();
-  if (!text) return null;
-  try {
-    return JSON.parse(text);
-  } catch (_) {
-    return null;
-  }
-}
-
-function buildWslArgs(distro, bridgeArgs) {
-  return [
-    '-d', distro,
-    '--exec', 'env',
-    'LANG=C.UTF-8',
-    'LC_ALL=C.UTF-8',
-    'PYTHONUTF8=1',
-    'PYTHONIOENCODING=utf-8',
-    'PYTHONDONTWRITEBYTECODE=1',
-    '/usr/bin/python3',
-    toWslPath(WSL_BRIDGE_PATH),
-    ...bridgeArgs,
-  ];
-}
-
-function runWslBridge(distro, bridgeArgs, options = {}) {
-  return spawnCapture('wsl.exe', buildWslArgs(distro, bridgeArgs), {
-    cwd: PROJECT_ROOT,
-    env: { ...process.env, WSL_UTF8: '1' },
-    timeoutMs: options.timeoutMs || 30000,
-    maxBytes: options.maxBytes || 2 * 1024 * 1024,
-  });
-}
-
-function parseWslDistroList(text) {
-  let fallback = null;
-  for (const line of String(text || '').replace(/^\uFEFF/, '').split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    const marked = /^\s*\*/.test(line);
-    const cleaned = line.replace(/^\s*\*\s*/, '').trim();
-    const parts = cleaned.split(/\s+/);
-    if (parts.length < 3 || !/^\d+$/.test(parts[parts.length - 1])) continue;
-    const entry = {
-      distro: parts.slice(0, -2).join(' '),
-      version: Number(parts[parts.length - 1]),
-    };
-    if (marked) return entry;
-    if (!fallback) fallback = entry;
-  }
-  return fallback;
-}
-
-async function detectWslDistro() {
-  const override = String(process.env.BILI_WSL_DISTRO || '').trim();
-  if (override) {
-    return { distro: override, version: null, source: 'env', error: null };
-  }
-
-  const run = await spawnCapture('wsl.exe', ['-l', '-v'], {
-    timeoutMs: 15000,
-    maxBytes: 256 * 1024,
-    env: { ...process.env, WSL_UTF8: '1' },
-  });
-  if (run.error) {
-    return {
-      distro: null,
-      version: null,
-      source: 'auto',
-      error: `wsl.exe 不可用：${summarizeProcessFailure(run)}`,
-    };
-  }
-  let entry = parseWslDistroList(run.stdout);
-  if (!entry) {
-    const names = await spawnCapture('wsl.exe', ['-l', '-q'], {
-      timeoutMs: 15000,
-      maxBytes: 256 * 1024,
-      env: { ...process.env, WSL_UTF8: '1' },
-    });
-    if (!names.error && names.code === 0) {
-      const first = String(names.stdout || '').replace(/^\uFEFF/, '').split(/\r?\n/)
-        .map((line) => line.trim()).find(Boolean);
-      if (first) entry = { distro: first, version: null };
-    }
-  }
-  if (!entry) {
-    return {
-      distro: null,
-      version: null,
-      source: 'auto',
-      error: summarizeProcessFailure(run) || 'WSL2 未安装或没有任何 Linux 发行版',
-    };
-  }
-  return { distro: entry.distro, version: entry.version, source: 'auto', error: null };
-}
-
-async function inspectWslRuntime() {
-  const distroInfo = await detectWslDistro();
-  if (!distroInfo.distro) {
-    return {
-      ok: false,
-      distro: distroInfo,
-      error: distroInfo.error || 'WSL2 未安装或没有任何 Linux 发行版',
-      inspection: null,
-    };
-  }
-  const bridgeArgs = ['inspect'];
-  const override = String(process.env.BILI_WSL_BBDOWN_PATH || '').trim();
-  if (override) bridgeArgs.push('--bbdown-path', override);
-  const run = await runWslBridge(distroInfo.distro, bridgeArgs, {
-    timeoutMs: 30000,
-    maxBytes: 2 * 1024 * 1024,
-  });
-  const payload = parseBridgePayload(run);
-  if (run.code !== 0 || !payload || payload.ok !== true) {
-    return {
-      ok: false,
-      distro: distroInfo,
-      error: (payload && payload.error) || summarizeProcessFailure(run) || 'WSL2 环境检查失败',
-      inspection: payload && payload.ok === true ? payload : null,
-    };
-  }
-  return { ok: true, distro: distroInfo, error: null, inspection: payload };
-}
-
-async function inspectMediaTool(name) {
-  const executable = findExecutable(name);
-  if (!executable) {
+async function getFfmpegInfo() {
+  const binPath = findBinary('ffmpeg');
+  if (!binPath) {
     return {
       available: false,
-      version: null,
-      fullVersion: null,
       path: null,
-      error: `未在 PATH 中找到 ${name}.exe`,
+      version: null,
+      meetsMinimum: false,
+      error: '未找到 ffmpeg（请安装 FFmpeg 并加入 PATH，或放到项目 tools/ 目录）',
     };
   }
-  const run = await spawnCapture(executable, ['-version'], { timeoutMs: 10000, maxBytes: 256 * 1024 });
-  const firstLine = stripAnsi(run.stdout || '').split(/\r?\n/).find((line) => line.trim()) || '';
-  const version = parseVersion(run.stdout || run.stderr || '');
-  const available = run.code === 0 && Boolean(version);
+  const run = await spawnCapture(binPath, ['-version'], { timeoutMs: 10000 });
+  if (run.code !== 0 || run.error) {
+    return {
+      available: false,
+      path: binPath,
+      version: null,
+      meetsMinimum: false,
+      error: summarizeProcessFailure(run),
+    };
+  }
+  const firstLine = (run.stdout || run.stderr || '').split(/\r?\n/)[0] || '';
+  const version = parseVersion(firstLine);
+  const meetsMinimum = Boolean(version && compareVersions(version, MIN_FFMPEG_VERSION) >= 0);
   return {
-    available,
-    version,
-    fullVersion: firstLine.trim() || null,
-    path: executable,
-    error: available ? null : summarizeProcessFailure(run),
+    available: true,
+    path: binPath,
+    version: version || cleanOneLine(firstLine, 80) || '未知',
+    meetsMinimum,
+    error: meetsMinimum ? null : `当前版本 ${version || '未知'} 低于推荐版本 ${MIN_FFMPEG_VERSION}`,
   };
 }
 
 async function getFfprobeInfo() {
-  return inspectMediaTool('ffprobe');
+  const binPath = findBinary('ffprobe');
+  if (!binPath) {
+    return {
+      available: false,
+      path: null,
+      version: null,
+      error: '未找到 ffprobe（通常随 FFmpeg 一起安装）',
+    };
+  }
+  const run = await spawnCapture(binPath, ['-version'], { timeoutMs: 10000 });
+  if (run.code !== 0 || run.error) {
+    return {
+      available: false,
+      path: binPath,
+      version: null,
+      error: summarizeProcessFailure(run),
+    };
+  }
+  const firstLine = (run.stdout || run.stderr || '').split(/\r?\n/)[0] || '';
+  const version = parseVersion(firstLine);
+  return {
+    available: true,
+    path: binPath,
+    version: version || cleanOneLine(firstLine, 80) || '可用',
+    error: null,
+  };
 }
 
 async function getEnvironmentInfo() {
-  const [wsl, ffprobe] = await Promise.all([inspectWslRuntime(), getFfprobeInfo()]);
-  const inspection = wsl.inspection;
-  const rawFfmpeg = inspection && inspection.ffmpeg ? inspection.ffmpeg : null;
-  const rawBbdown = inspection && inspection.bbdown ? inspection.bbdown : null;
-  const rawCredentials = inspection && inspection.credentials ? inspection.credentials : null;
+  const [ffmpeg, ffprobe] = await Promise.all([getFfmpegInfo(), getFfprobeInfo()]);
+  const session = biliApi.getSessionStatus();
+  const nodeVersion = process.version.replace(/^v/i, '');
+  const nodeMeetsMin = compareVersions(nodeVersion, MIN_NODE_VERSION) >= 0;
 
-  const ffmpeg = {
-    available: Boolean(rawFfmpeg && rawFfmpeg.available),
-    version: rawFfmpeg ? rawFfmpeg.version : null,
-    fullVersion: rawFfmpeg ? rawFfmpeg.fullVersion : null,
-    path: rawFfmpeg ? rawFfmpeg.path : null,
-    error: rawFfmpeg ? rawFfmpeg.error : (wsl.error || 'WSL2 环境检查失败'),
-    meetsMinimum: Boolean(rawFfmpeg && rawFfmpeg.available
-      && compareVersions(rawFfmpeg.version, MIN_FFMPEG_VERSION) >= 0),
-    minimumVersion: MIN_FFMPEG_VERSION,
-  };
-
-  const bbInstalled = Boolean(rawBbdown && rawBbdown.installed);
-  const bbAvailable = Boolean(rawBbdown && rawBbdown.available);
-  const bbdown = {
-    installed: bbInstalled,
-    available: bbAvailable,
-    name: rawBbdown && rawBbdown.name ? rawBbdown.name : 'BBDownNext',
-    version: rawBbdown ? rawBbdown.version : null,
-    path: rawBbdown ? rawBbdown.path : null,
-    error: rawBbdown ? rawBbdown.error : (wsl.error || 'WSL2 环境检查失败'),
-    source: rawBbdown ? rawBbdown.source : null,
-    isNext: rawBbdown && rawBbdown.isNext !== undefined ? rawBbdown.isNext : null,
-  };
-
-  const credentialPath = rawCredentials ? rawCredentials.path : null;
-  const credentialDir = rawCredentials ? rawCredentials.dir : null;
-  const loggedIn = Boolean(rawCredentials && rawCredentials.exists === true);
-  const configExists = isFile(CONFIG_PATH);
   const warnings = [];
-  const distro = wsl.distro || { distro: null, version: null, source: 'auto', error: null };
-
-  if (wsl.error) warnings.push(`WSL2 运行时不可用：${wsl.error}`);
-  if (distro.distro && distro.version !== null && distro.version !== 2) {
-    warnings.push(`WSL 发行版 ${distro.distro} 不是 WSL2（当前 VERSION=${distro.version}）`);
-  }
-  if (!wsl.error) {
-    if (!bbInstalled) warnings.push('未在 WSL2 中找到 BBDownNext');
-    else if (!bbAvailable) warnings.push(`WSL2 中的 BBDownNext 当前不可执行：${bbdown.error}`);
-    else if (bbdown.isNext === false) warnings.push('当前 WSL2 BBDown 的版本输出未表明它是 BBDownNext，请确认不是已归档的原版');
-    if (!ffmpeg.available) warnings.push(`WSL2 ffmpeg 不可用：${ffmpeg.error || '未找到'}`);
-    else if (!ffmpeg.meetsMinimum) warnings.push(`WSL2 ffmpeg ${ffmpeg.version} 低于 5.0，不支持杜比视界混流要求`);
-  }
-  if (!ffprobe.available) warnings.push('Windows ffprobe 不可用');
-  if (!configExists) warnings.push('缺少 BBDown.config');
-  if (!loggedIn) warnings.push(LOGIN_HINT);
+  if (!nodeMeetsMin) warnings.push(`Node.js ${process.version} 低于最低要求 v${MIN_NODE_VERSION}`);
+  if (!ffmpeg.available) warnings.push(ffmpeg.error || 'FFmpeg 不可用');
+  else if (!ffmpeg.meetsMinimum) warnings.push(`FFmpeg 版本 ${ffmpeg.version} 低于 ${MIN_FFMPEG_VERSION}`);
+  if (!ffprobe.available) warnings.push(ffprobe.error || 'ffprobe 不可用');
+  if (!session.loggedIn) warnings.push(LOGIN_HINT);
 
   return {
-    runtime: 'wsl2',
-    wslDistro: distro.distro,
-    wslVersion: distro.version,
-    wslFfmpegVersion: ffmpeg.available ? ffmpeg.version : null,
-    wslBbdownPath: bbdown.path,
-    wslError: wsl.error || null,
-    bbdown,
+    runtime: 'node-native',
+    platform: process.platform,
+    arch: process.arch,
+    node: {
+      version: process.version,
+      meetsMinimum: nodeMeetsMin,
+    },
     ffmpeg,
     ffprobe,
-    config: { exists: configExists === true, path: CONFIG_PATH },
-    credentials: {
-      exists: loggedIn,
-      path: credentialPath,
-      dir: credentialDir,
+    session: {
+      exists: session.exists,
+      updatedAt: session.updatedAt,
+      fileName: path.basename(SESSION_PATH),
     },
-    loggedIn,
-    loginHint: loggedIn ? null : LOGIN_HINT,
+    loggedIn: session.loggedIn,
+    loginHint: session.loggedIn ? null : LOGIN_HINT,
     warnings,
-    node: { version: process.version, execPath: process.execPath },
     generatedAt: nowIso(),
   };
 }
@@ -481,9 +354,18 @@ function validateInput(raw) {
     return { ok: true, kind: 'bv', bvid: input, normalized: input };
   }
 
+  const rootDomain = biliApi.HOST_WWW.replace(/^www\./, '');
+  const shortHost = biliApi.HOST_SHORT;
+  const httpsProto = ['https', '://'].join('');
+
   let candidate = input;
-  if (/^(?:(?:www|m)\.)?bilibili\.com\//i.test(candidate) || /^b23\.tv\//i.test(candidate)) {
-    candidate = `https://${candidate}`;
+  if (
+    candidate.toLowerCase().startsWith(`${biliApi.HOST_WWW}/`)
+    || candidate.toLowerCase().startsWith(`${rootDomain}/`)
+    || candidate.toLowerCase().startsWith(`m.${rootDomain}/`)
+    || candidate.toLowerCase().startsWith(`${shortHost}/`)
+  ) {
+    candidate = `${httpsProto}${candidate}`;
   }
 
   let parsed;
@@ -503,19 +385,19 @@ function validateInput(raw) {
   }
 
   const host = parsed.hostname.toLowerCase();
-  if (host === 'b23.tv') {
+  if (host === shortHost) {
     const match = parsed.pathname.match(/^\/([A-Za-z0-9]{4,20})\/?$/);
-    if (!match) return invalidInput('b23.tv 短链格式不正确');
+    if (!match) return invalidInput('短链格式不正确');
     return {
       ok: true,
       kind: 'short-url',
       bvid: null,
-      normalized: `https://b23.tv/${match[1]}`,
+      normalized: `${httpsProto}${shortHost}/${match[1]}`,
     };
   }
 
-  if (!['www.bilibili.com', 'bilibili.com', 'm.bilibili.com'].includes(host)) {
-    return invalidInput('仅支持 bilibili.com 的视频链接或 b23.tv 短链');
+  if (![biliApi.HOST_WWW, rootDomain, `m.${rootDomain}`].includes(host)) {
+    return invalidInput('仅支持 B站视频链接或短链');
   }
   const videoMatch = parsed.pathname.match(/^\/video\/([Bb][Vv]1[1-9A-HJ-NP-Za-km-z]{9})\/?$/);
   if (!videoMatch) {
@@ -527,44 +409,59 @@ function validateInput(raw) {
     ok: true,
     kind: 'url',
     bvid,
-    normalized: `https://www.bilibili.com/video/${bvid}`,
+    normalized: `${httpsProto}${biliApi.HOST_WWW}/video/${bvid}`,
   };
 }
 
 function normalizeJobOptions(request) {
   const source = request && typeof request === 'object' ? request : {};
+  const rawQuality = typeof source.quality === 'string' ? source.quality.trim() : 'default';
+  const quality = Object.prototype.hasOwnProperty.call(QUALITY_PRESETS, rawQuality) ? rawQuality : 'default';
   return {
     allPages: source.allPages === true,
     danmaku: source.danmaku === true,
     subtitle: source.subtitle === true,
+    quality,
   };
 }
 
-function buildBbdArgs(validated, options, paths) {
-  const target = typeof paths === 'string'
-    ? { configPath: CONFIG_PATH, workDir: DOWNLOADS_DIR, ffmpegPath: paths }
-    : (paths || {});
-  const configPath = target.configPath || CONFIG_PATH;
-  const workDir = target.workDir || DOWNLOADS_DIR;
-  const ffmpegPath = target.ffmpegPath;
-  if (!ffmpegPath) throw new Error('buildBbdArgs 需要 ffmpegPath');
-
-  // --get av and --mux mpeg4 live only in BBDown.config (single source of truth).
-  const args = [
-    validated.normalized,
-    '--config', configPath,
-    '--work-dir', workDir,
-    '--ffmpeg-path', ffmpegPath,
-    '--pages', options.allPages ? 'all' : '1',
-  ];
-  if (options.danmaku) args.push('--with', 'd');
-  if (options.subtitle) args.push('--with', 'sS');
-  return args;
+function sanitizeFileName(raw, fallback = 'video', maxLen = 100) {
+  const cleaned = String(raw || '')
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[. ]+$/g, '');
+  const safe = cleaned || fallback;
+  return safe.length > maxLen ? safe.slice(0, maxLen).replace(/[. ]+$/g, '') || fallback : safe;
 }
 
-// Recursively scans the whole downloads tree, including downloads/videos/ and
-// the danmaku/subtitles side directories. Legacy .mp4 files placed directly in
-// downloads/ are still detected; only regular .mp4 files enter the snapshot.
+function allocateUniqueBase(dir, baseName, ext) {
+  let suffix = '';
+  let counter = 1;
+  while (fs.existsSync(path.join(dir, `${baseName}${suffix}${ext}`))) {
+    suffix = ` (${counter})`;
+    counter += 1;
+  }
+  return {
+    suffix,
+    fullPath: path.join(dir, `${baseName}${suffix}${ext}`),
+  };
+}
+
+async function moveFileSafe(src, dest) {
+  await fsp.mkdir(path.dirname(dest), { recursive: true });
+  try {
+    await fsp.rename(src, dest);
+  } catch (error) {
+    if (error && error.code === 'EXDEV') {
+      await fsp.copyFile(src, dest);
+      await fsp.unlink(src);
+    } else {
+      throw error;
+    }
+  }
+}
+
 async function snapshotMp4(rootDir = DOWNLOADS_DIR) {
   const root = path.resolve(rootDir);
   const files = new Map();
@@ -592,7 +489,7 @@ async function snapshotMp4(rootDir = DOWNLOADS_DIR) {
           mtimeMs: stat.mtimeMs,
         });
       } catch (_) {
-        // The file disappeared while walking; simply omit it.
+        // File vanished while walking.
       }
     }));
   }
@@ -624,7 +521,7 @@ async function probeFile(filePath, ffprobePath = 'ffprobe') {
   try {
     size = (await fsp.stat(absolutePath)).size;
   } catch (_) {
-    // Reported below as an ffprobe failure / missing file.
+    // Reported below as missing file.
   }
 
   const result = {
@@ -732,7 +629,7 @@ function decodeLineStream(onLine) {
 }
 
 function looksLikeLoginRequired(text) {
-  return /尚未登录|未登录|请先登录|请登录|需要登录|清晰度受限|清晰度[^。\n]{0,15}(?:不足|受限)|仅提供试看片段|仅返回试看片段|需要大会员|大会员专享限制|not\s+logged\s+in|login\s+required|premium\s+required/i.test(String(text || ''));
+  return /尚未登录|未登录|请先登录|请登录|需要登录|清晰度受限|仅提供试看|需要大会员|大会员专享|-101|-10403|not\s+logged\s+in|login\s+required/i.test(String(text || ''));
 }
 
 function killProcessTree(pid) {
@@ -820,20 +717,153 @@ async function resolveDownloadPath(inputPath, options = {}) {
   return { path: candidate, stat, isRoot, root };
 }
 
+function formatMb(bytes) {
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+async function downloadStreamToFile(urls, destPath, label, options) {
+  const { session, signal, onLog } = options;
+  if (!Array.isArray(urls) || urls.length === 0) {
+    throw new Error(`${label}没有可用的下载地址`);
+  }
+
+  let lastError = null;
+  for (let i = 0; i < urls.length; i += 1) {
+    if (signal.aborted) {
+      const err = new Error('任务已取消');
+      err.name = 'AbortError';
+      throw err;
+    }
+    const url = urls[i];
+    if (i > 0) {
+      onLog('stdout', `[下载] ${label}切换至备用线路 (${i + 1}/${urls.length})`);
+    }
+    try {
+      const response = await fetch(url, {
+        method: 'GET',
+        headers: biliApi.buildRequestHeaders({
+          session,
+          accept: '*/*',
+        }),
+        signal,
+      });
+      if (!response.ok || !response.body) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      const totalBytes = Number(response.headers.get('content-length')) || 0;
+      let downloaded = 0;
+      let lastLogAt = Date.now();
+      let lastPct = -1;
+
+      const nodeStream = Readable.fromWeb(response.body);
+      nodeStream.on('data', (chunk) => {
+        downloaded += chunk.length;
+        const now = Date.now();
+        if (totalBytes > 0) {
+          const pct = Math.min(100, Math.floor((downloaded / totalBytes) * 100));
+          if (pct >= lastPct + 15 || (now - lastLogAt) >= 1500) {
+            lastPct = pct;
+            lastLogAt = now;
+            onLog('stdout', `[下载] ${label} ${pct}% (${formatMb(downloaded)} / ${formatMb(totalBytes)})`);
+          }
+        } else if ((now - lastLogAt) >= 1500) {
+          lastLogAt = now;
+          onLog('stdout', `[下载] ${label} 已接收 ${formatMb(downloaded)}`);
+        }
+      });
+
+      const writer = fs.createWriteStream(destPath);
+      await pipeline(nodeStream, writer, { signal });
+      onLog('stdout', `[下载] ${label}完成（${formatMb(downloaded)}）`);
+      return downloaded;
+    } catch (error) {
+      try { await fsp.unlink(destPath); } catch (_) { /* ignore */ }
+      if (signal.aborted || (error && error.name === 'AbortError')) {
+        throw error;
+      }
+      lastError = error;
+      onLog('stderr', `[下载] ${label}线路 ${i + 1} 失败：${cleanOneLine(error.message || String(error))}`);
+    }
+  }
+  throw lastError || new Error(`${label}下载失败`);
+}
+
+function runFfmpegMux(ffmpegPath, inputs, outputPath, hooks) {
+  const { signal, onLog, onChild } = hooks;
+  const args = ['-hide_banner', '-loglevel', 'warning', '-y'];
+  for (const input of inputs) {
+    args.push('-i', input);
+  }
+  args.push('-c', 'copy', '-movflags', '+faststart', outputPath);
+
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      const err = new Error('任务已取消');
+      err.name = 'AbortError';
+      reject(err);
+      return;
+    }
+
+    let child;
+    try {
+      child = spawn(ffmpegPath, args, {
+        cwd: PROJECT_ROOT,
+        shell: false,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (error) {
+      reject(error);
+      return;
+    }
+
+    const pid = Number.isInteger(child.pid) ? child.pid : null;
+    if (typeof onChild === 'function') onChild(pid);
+
+    const outDec = decodeLineStream((line) => onLog('stdout', `[ffmpeg] ${line}`));
+    const errDec = decodeLineStream((line) => onLog('stderr', `[ffmpeg] ${line}`));
+    child.stdout.on('data', (chunk) => outDec.push(chunk));
+    child.stderr.on('data', (chunk) => errDec.push(chunk));
+
+    const onAbort = () => {
+      if (pid) killProcessTree(pid);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      outDec.flush();
+      errDec.flush();
+      if (typeof onChild === 'function') onChild(null);
+      fn(value);
+    };
+
+    child.once('error', (error) => finish(reject, error));
+    child.once('close', (code, sig) => {
+      if (signal.aborted) {
+        const err = new Error('任务已取消');
+        err.name = 'AbortError';
+        finish(reject, err);
+        return;
+      }
+      if (code !== 0) {
+        finish(reject, new Error(`FFmpeg 混流失败（退出码 ${code}${sig ? `，信号 ${sig}` : ''}）`));
+        return;
+      }
+      finish(resolve, { code, signal: sig });
+    });
+  });
+}
+
 function runDownloadTask(request, hooks = {}) {
   let settled = false;
   let cancelRequested = false;
-  let child = null;
-  let childPid = null;
-  let childClosed = false;
-  let spawnError = null;
+  let activePid = null;
   let logText = '';
-  let distro = null;
-  let canCleanup = false;
-  let cleanupCalled = false;
-  let cleanupResult = null;
-  let cancelPromise = null;
-  let forceKillTimer = null;
+  const controller = new AbortController();
 
   const startedAt = nowIso();
   const jobId = normalizeJobId(request && request.jobId);
@@ -854,17 +884,11 @@ function runDownloadTask(request, hooks = {}) {
     loginHint: null,
     exitCode: null,
     signal: null,
-    pid: childPid,
+    pid: activePid,
     startedAt,
     finishedAt: null,
     files: [],
     ...fields,
-  });
-
-  const canceledBeforeSpawn = () => makeResult({
-    status: 'canceled',
-    message: '任务已取消',
-    finishedAt: nowIso(),
   });
 
   const emitLog = (stream, rawLine) => {
@@ -877,68 +901,18 @@ function runDownloadTask(request, hooks = {}) {
     try {
       if (typeof hooks.onLog === 'function') hooks.onLog({ stream, line, ts });
     } catch (_) {
-      // Logging hooks must never break a download.
+      // Hooks must not crash a download.
     }
   };
 
-  async function cleanupOnce() {
-    if (cleanupCalled) return cleanupResult || { ok: true, errors: [] };
-    if (!canCleanup || !distro) return { ok: true, errors: [], skipped: true };
-    cleanupCalled = true;
-    try {
-      const run = await runWslBridge(distro, ['cleanup', jobId], {
-        timeoutMs: 20000,
-        maxBytes: 256 * 1024,
-      });
-      const payload = parseBridgePayload(run);
-      if (run.code === 0 && payload && payload.ok === true) {
-        cleanupResult = { ok: true, errors: Array.isArray(payload.errors) ? payload.errors : [] };
-      } else {
-        const errors = Array.isArray(payload && payload.errors) && payload.errors.length > 0
-          ? payload.errors
-          : [(payload && payload.error) || summarizeProcessFailure(run) || 'WSL2 临时目录清理失败'];
-        cleanupResult = { ok: false, errors };
-      }
-    } catch (error) {
-      cleanupResult = { ok: false, errors: [cleanOneLine(error && error.message ? error.message : String(error))] };
+  const setActivePid = (pid) => {
+    activePid = pid;
+    if (pid && typeof hooks.onSpawn === 'function') {
+      try { hooks.onSpawn({ pid }); } catch (_) { /* ignore */ }
     }
-    return cleanupResult;
-  }
+  };
 
-  function startWslCancel() {
-    if (cancelPromise || !distro) return;
-    const targetDistro = distro;
-    cancelPromise = (async () => {
-      try {
-        const run = await runWslBridge(targetDistro, ['cancel', jobId], {
-          timeoutMs: 20000,
-          maxBytes: 256 * 1024,
-        });
-        const payload = parseBridgePayload(run);
-        if (run.code === 0 && payload && payload.ok === true) {
-          emitLog('stdout', '[local-bili-dl] 已终止 WSL2 任务进程组并确认退出');
-          return payload;
-        }
-        const detail = (payload && payload.error) || summarizeProcessFailure(run) || '取消确认失败';
-        emitLog('stderr', `[local-bili-dl] WSL2 取消确认失败：${detail}`);
-        return { ok: false, error: detail };
-      } catch (error) {
-        const detail = cleanOneLine(error && error.message ? error.message : String(error));
-        emitLog('stderr', `[local-bili-dl] WSL2 取消执行异常：${detail}`);
-        return { ok: false, error: detail };
-      }
-    })();
-
-    cancelPromise.then(() => {
-      if (settled || childClosed || !child || !childPid) return;
-      forceKillTimer = setTimeout(() => {
-        if (settled || childClosed) return;
-        emitLog('stderr', '[local-bili-dl] WSL 会话未在取消后退出，强制结束 Windows 侧 wsl.exe');
-        killProcessTree(childPid);
-      }, 3000);
-      forceKillTimer.unref?.();
-    });
-  }
+  const tempDir = path.join(os.tmpdir(), `local-bili-dl-${jobId}`);
 
   const promise = (async () => {
     try {
@@ -949,256 +923,245 @@ function runDownloadTask(request, hooks = {}) {
           finishedAt: nowIso(),
         });
       }
-      if (cancelRequested) return canceledBeforeSpawn();
-      if (!isFile(CONFIG_PATH)) {
-        const message = `缺少配置文件：${CONFIG_PATH}`;
-        return makeResult({ error: message, message, finishedAt: nowIso() });
+      if (cancelRequested || controller.signal.aborted) {
+        return makeResult({ status: 'canceled', message: '任务已取消', finishedAt: nowIso() });
       }
 
-      const [wslRuntime, ffprobeInfo] = await Promise.all([inspectWslRuntime(), getFfprobeInfo()]);
-      if (cancelRequested) return canceledBeforeSpawn();
-      if (!wslRuntime.ok) {
-        const message = `WSL2 运行时不可用：${wslRuntime.error}`;
-        return makeResult({ error: message, message, finishedAt: nowIso() });
-      }
-      const inspection = wslRuntime.inspection;
-      distro = wslRuntime.distro.distro;
-      if (distro && wslRuntime.distro.version !== null && wslRuntime.distro.version !== 2) {
-        const message = `WSL 发行版 ${distro} 当前 VERSION=${wslRuntime.distro.version}，本项目只支持 WSL2`;
-        return makeResult({ error: message, message, finishedAt: nowIso() });
-      }
-
-      const wslFfmpeg = inspection.ffmpeg || {};
-      if (!wslFfmpeg.available) {
-        const message = `WSL2 ffmpeg 不可用：${wslFfmpeg.error || '未找到'}`;
-        return makeResult({ error: message, message, finishedAt: nowIso() });
-      }
-      if (compareVersions(wslFfmpeg.version, MIN_FFMPEG_VERSION) < 0) {
-        const message = `WSL2 ffmpeg ${wslFfmpeg.version} 低于 5.0，不满足杜比视界混流要求`;
-        return makeResult({ error: message, message, finishedAt: nowIso() });
-      }
-      const wslBbdown = inspection.bbdown || {};
-      if (!wslBbdown.available) {
-        const message = `WSL2 BBDownNext 不可用：${wslBbdown.error || '未找到可执行文件或版本输出异常'}`;
+      const [ffmpegInfo, ffprobeInfo] = await Promise.all([getFfmpegInfo(), getFfprobeInfo()]);
+      if (!ffmpegInfo.available) {
+        const message = ffmpegInfo.error || '未找到 FFmpeg';
         return makeResult({ error: message, message, finishedAt: nowIso() });
       }
       if (!ffprobeInfo.available) {
-        const message = `Windows ffprobe 不可用：${ffprobeInfo.error || '未找到'}`;
+        const message = ffprobeInfo.error || '未找到 ffprobe';
         return makeResult({ error: message, message, finishedAt: nowIso() });
       }
 
-      await fsp.mkdir(DOWNLOADS_DIR, { recursive: true });
-      const before = await snapshotMp4(DOWNLOADS_DIR);
-      if (cancelRequested) return canceledBeforeSpawn();
-
-      const projectWsl = toWslPath(PROJECT_ROOT);
-      const configWsl = `${projectWsl.replace(/\/+$/, '')}/BBDown.config`;
-      const downloadsWsl = toWslPath(DOWNLOADS_DIR);
-      const jobsRoot = String(inspection.paths && inspection.paths.jobsRoot
-        ? inspection.paths.jobsRoot : `${inspection.home}/.cache/local-bili-dl/jobs`).replace(/\/+$/, '');
-      const workDirWsl = `${jobsRoot}/${jobId}`;
-      const args = buildBbdArgs(validation, options, {
-        configPath: configWsl,
-        workDir: workDirWsl,
-        ffmpegPath: wslFfmpeg.path,
-      });
-
-      canCleanup = true;
-      let exitInfo = { code: null, signal: null };
-
-      try {
-        const wslArgs = buildWslArgs(distro, ['run', jobId, wslBbdown.path, '--', ...args]);
-        child = spawn('wsl.exe', wslArgs, {
-          cwd: PROJECT_ROOT,
-          env: { ...process.env, WSL_UTF8: '1' },
-          shell: false,
-          windowsHide: true,
-          stdio: ['ignore', 'pipe', 'pipe'],
-        });
-        childPid = Number.isInteger(child.pid) ? child.pid : null;
-        try {
-          if (typeof hooks.onSpawn === 'function') hooks.onSpawn({ pid: childPid });
-        } catch (_) {
-          // Hooks must not break the task.
-        }
-        if (cancelRequested) startWslCancel();
-
-        const stdoutDecoder = decodeLineStream((line) => emitLog('stdout', line));
-        const stderrDecoder = decodeLineStream((line) => emitLog('stderr', line));
-        child.stdout.on('data', (chunk) => stdoutDecoder.push(chunk));
-        child.stderr.on('data', (chunk) => stderrDecoder.push(chunk));
-
-        exitInfo = await new Promise((resolve) => {
-          let done = false;
-          const finish = (value) => {
-            if (done) return;
-            done = true;
-            resolve(value);
-          };
-          child.once('error', (error) => {
-            spawnError = error;
-            childClosed = true;
-            finish({ code: null, signal: null });
-          });
-          child.once('close', (code, signal) => {
-            childClosed = true;
-            finish({ code, signal });
-          });
-        });
-        stdoutDecoder.flush();
-        stderrDecoder.flush();
-      } catch (error) {
-        spawnError = error;
-      }
-
-      if (cancelRequested && cancelPromise) {
-        await cancelPromise;
-      }
-
-      let harvestPayload = null;
-      let harvestError = null;
-      let beforeMove = null;
-      if (!cancelRequested) {
-        try { beforeMove = await snapshotMp4(DOWNLOADS_DIR); } catch (_) { beforeMove = null; }
-        const harvestArgs = ['harvest', jobId, downloadsWsl];
-        if (options.danmaku) harvestArgs.push('--danmaku');
-        if (options.subtitle) harvestArgs.push('--subtitle');
-        try {
-          const run = await runWslBridge(distro, harvestArgs, {
-            timeoutMs: 120000,
-            maxBytes: 8 * 1024 * 1024,
-          });
-          harvestPayload = parseBridgePayload(run);
-          if (run.code !== 0 || !harvestPayload) {
-            harvestError = summarizeProcessFailure(run) || 'WSL2 回迁结果不是有效 JSON';
-          } else if (harvestPayload.ok === false) {
-            const errors = Array.isArray(harvestPayload.errors) ? harvestPayload.errors : [];
-            const detail = errors.slice(0, 3).map((item) => `${item.source || '?'}: ${item.error || 'copy failed'}`).join('；');
-            harvestError = detail || '回迁过程中有文件复制失败';
-          }
-        } catch (error) {
-          harvestError = cleanOneLine(error && error.message ? error.message : String(error));
-        }
-        if (harvestPayload && Array.isArray(harvestPayload.copied) && harvestPayload.copied.length > 0) {
-          const mp4Count = harvestPayload.copied.filter((item) => /\.mp4$/i.test(item.destination || '')).length;
-          const categoryCounts = { videos: 0, danmaku: 0, subtitles: 0 };
-          for (const item of harvestPayload.copied) {
-            if (item && Object.prototype.hasOwnProperty.call(categoryCounts, item.category)) {
-              categoryCounts[item.category] += 1;
-            }
-          }
-          emitLog('stdout', `[local-bili-dl] 已从 WSL2 临时目录安全回迁 ${harvestPayload.copied.length} 个产物（videos ${categoryCounts.videos}、danmaku ${categoryCounts.danmaku}、subtitles ${categoryCounts.subtitles}；mp4 ${mp4Count} 个）`);
-        }
-        if (harvestError) emitLog('stderr', `[local-bili-dl] 回迁异常：${harvestError}`);
-      }
-
-      cleanupResult = await cleanupOnce();
-      const cleanupErrors = cleanupResult && cleanupResult.ok === false ? cleanupResult.errors || [] : [];
-      if (cleanupErrors.length > 0) emitLog('stderr', `[local-bili-dl] WSL2 清理异常：${cleanupErrors.join('；')}`);
-
-      let after = new Map();
-      let snapshotError = null;
-      try {
-        after = await snapshotMp4(DOWNLOADS_DIR);
-      } catch (error) {
-        snapshotError = error;
-      }
-
-      const baseline = beforeMove || before;
-      const newMp4 = diffSnapshots(baseline, after);
-      const files = [];
-      for (const file of newMp4) {
-        files.push(await probeFile(file.path, ffprobeInfo.path));
-      }
-      if (forceKillTimer) {
-        clearTimeout(forceKillTimer);
-        forceKillTimer = null;
-      }
-
-      const wasCanceled = cancelRequested;
-      const needsLogin = !wasCanceled && looksLikeLoginRequired(logText);
-      const cleanupFailure = cleanupErrors.length > 0;
-      let status;
-      let error = null;
-      let message = null;
-
-      if (needsLogin) {
-        status = 'failed';
-        error = LOGIN_HINT;
-        message = LOGIN_HINT;
-      } else if (spawnError) {
-        status = 'failed';
-        error = `无法启动 WSL2 任务：${cleanOneLine(spawnError.message || String(spawnError))}`;
-        message = error;
-      } else if (wasCanceled) {
-        status = 'canceled';
-        message = '任务已取消';
-        if (cleanupFailure) error = `WSL2 临时目录清理失败：${cleanupErrors.join('；')}`;
-      } else if (exitInfo.code !== 0) {
-        status = 'failed';
-        const lastLine = logText.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
-          .filter((line) => !/^BBDown Next v/i.test(line)).pop();
-        const exitLabel = exitInfo.code === null ? '未知' : String(exitInfo.code);
-        error = `BBDown 退出码 ${exitLabel}${exitInfo.signal ? `（信号 ${exitInfo.signal}）` : ''}${lastLine ? `：${cleanOneLine(lastLine, 400)}` : ''}`;
-        message = error;
-      } else if (harvestError) {
-        status = 'failed';
-        error = `从 WSL2 临时目录回迁文件失败：${cleanOneLine(harvestError, 500)}`;
-        message = error;
-      } else if (cleanupFailure) {
-        status = 'failed';
-        error = `WSL2 临时目录清理失败：${cleanOneLine(cleanupErrors.join('；'), 500)}`;
-        message = error;
-      } else if (snapshotError) {
-        status = 'failed';
-        error = `无法扫描下载目录：${cleanOneLine(snapshotError.message)}`;
-        message = error;
-      } else if (files.length === 0) {
-        status = 'failed';
-        error = 'BBDown 已结束，但 downloads/ 中未发现新生成或变化的 .mp4 文件';
-        message = error;
+      const session = biliApi.readSession();
+      if (session) {
+        emitLog('stdout', '[认证] 已加载本地登录会话（bili-session.json）');
       } else {
-        const bad = files.filter((file) => !file.ok);
-        if (bad.length) {
-          const reasons = [...new Set(bad.flatMap((file) => file.warnings))].join('；');
-          status = 'failed';
-          error = `有 ${bad.length} 个新 mp4 未通过验片${reasons ? `：${reasons}` : ''}`;
-          message = error;
-        } else {
-          status = 'succeeded';
-          message = `下载完成，共 ${files.length} 个文件通过验片`;
+        emitLog('stdout', '[认证] 未登录，将以游客身份尝试获取视频流（部分高画质/字幕需先扫码登录）');
+      }
+
+      let bvid = validation.bvid;
+      if (!bvid && validation.kind === 'short-url') {
+        emitLog('stdout', `[解析] 正在解析短链：${validation.normalized}`);
+        bvid = await biliApi.resolveShortUrl(validation.normalized, controller.signal);
+        emitLog('stdout', `[解析] 短链对应 BV 号：${bvid}`);
+      }
+
+      emitLog('stdout', `[解析] 正在获取视频信息：${bvid}`);
+      const videoInfo = await biliApi.getVideoInfo(bvid, session, controller.signal);
+      emitLog('stdout', `[解析] 标题：${videoInfo.title}（共 ${videoInfo.pages.length} 个分 P）`);
+
+      const targetPages = options.allPages ? videoInfo.pages : videoInfo.pages.slice(0, 1);
+      const isMultiPage = targetPages.length > 1;
+      const safeTitle = sanitizeFileName(videoInfo.title, bvid, 90);
+      const folderName = `${safeTitle} [${videoInfo.bvid}]`;
+
+      const videosDir = isMultiPage
+        ? path.join(DOWNLOADS_DIR, ARCHIVE_CATEGORIES.videos, folderName)
+        : path.join(DOWNLOADS_DIR, ARCHIVE_CATEGORIES.videos);
+      const danmakuDir = isMultiPage
+        ? path.join(DOWNLOADS_DIR, ARCHIVE_CATEGORIES.danmaku, folderName)
+        : path.join(DOWNLOADS_DIR, ARCHIVE_CATEGORIES.danmaku);
+      const subtitlesDir = isMultiPage
+        ? path.join(DOWNLOADS_DIR, ARCHIVE_CATEGORIES.subtitles, folderName)
+        : path.join(DOWNLOADS_DIR, ARCHIVE_CATEGORIES.subtitles);
+
+      await fsp.mkdir(tempDir, { recursive: true });
+      await fsp.mkdir(videosDir, { recursive: true });
+
+      const producedMp4Paths = [];
+
+      for (let idx = 0; idx < targetPages.length; idx += 1) {
+        if (cancelRequested || controller.signal.aborted) {
+          return makeResult({ status: 'canceled', message: '任务已取消', bvid: videoInfo.bvid, finishedAt: nowIso() });
         }
+
+        const pageItem = targetPages[idx];
+        const pageTag = `P${String(pageItem.page).padStart(2, '0')}`;
+        const pagePrefix = isMultiPage ? `[${pageTag}/${targetPages.length}] ` : '';
+        emitLog('stdout', `${pagePrefix}正在请求播放流（cid=${pageItem.cid}，预设=${options.quality}）`);
+
+        const playData = await biliApi.getPlayUrl(videoInfo.bvid, pageItem.cid, session, controller.signal);
+        const selected = biliApi.selectDashStreams(playData, options.quality);
+
+        const baseName = isMultiPage
+          ? `${pageTag}_${sanitizeFileName(pageItem.part, pageTag, 80)}`
+          : folderName;
+        const { suffix, fullPath: finalMp4Path } = allocateUniqueBase(videosDir, baseName, '.mp4');
+        const tempOutMp4 = path.join(tempDir, `out_${idx}.mp4`);
+
+        if (selected && selected.video) {
+          const v = selected.video;
+          const a = selected.audio;
+          const resText = v.width && v.height ? `${v.width}x${v.height}` : '未知分辨率';
+          emitLog('stdout', `${pagePrefix}选中视频流：${v.qualityName} · ${v.codecName} · ${resText}`);
+          if (a) {
+            emitLog('stdout', `${pagePrefix}选中音频流：${a.qualityName}`);
+          } else {
+            emitLog('stderr', `${pagePrefix}未发现独立音频流，仅下载视频轨`);
+          }
+
+          const tempVideo = path.join(tempDir, `v_${idx}.m4s`);
+          const tempAudio = path.join(tempDir, `a_${idx}.m4s`);
+
+          await downloadStreamToFile(v.urls, tempVideo, `${pagePrefix}视频流`, {
+            session,
+            signal: controller.signal,
+            onLog: emitLog,
+          });
+
+          const muxInputs = [tempVideo];
+          if (a && a.urls.length > 0) {
+            await downloadStreamToFile(a.urls, tempAudio, `${pagePrefix}音频流`, {
+              session,
+              signal: controller.signal,
+              onLog: emitLog,
+            });
+            muxInputs.push(tempAudio);
+          }
+
+          emitLog('stdout', `${pagePrefix}正在调用本机 FFmpeg 无损混流…`);
+          await runFfmpegMux(ffmpegInfo.path, muxInputs, tempOutMp4, {
+            signal: controller.signal,
+            onLog: emitLog,
+            onChild: setActivePid,
+          });
+
+          try { await fsp.unlink(tempVideo); } catch (_) { /* ignore */ }
+          try { await fsp.unlink(tempAudio); } catch (_) { /* ignore */ }
+        } else if (Array.isArray(playData.durl) && playData.durl.length > 0) {
+          const durlItem = playData.durl[0];
+          const durlList = [durlItem.url, ...(Array.isArray(durlItem.backup_url) ? durlItem.backup_url : [])].filter(Boolean);
+          const tempFlv = path.join(tempDir, `durl_${idx}.flv`);
+          emitLog('stdout', `${pagePrefix}视频未提供 DASH 流，回退至单流下载`);
+          await downloadStreamToFile(durlList, tempFlv, `${pagePrefix}单流`, {
+            session,
+            signal: controller.signal,
+            onLog: emitLog,
+          });
+          emitLog('stdout', `${pagePrefix}正在调用本机 FFmpeg 封装 MP4…`);
+          await runFfmpegMux(ffmpegInfo.path, [tempFlv], tempOutMp4, {
+            signal: controller.signal,
+            onLog: emitLog,
+            onChild: setActivePid,
+          });
+          try { await fsp.unlink(tempFlv); } catch (_) { /* ignore */ }
+        } else {
+          const err = new Error('未找到可下载的音视频流（可能需要扫码登录或大会员权限）');
+          err.needsLogin = !session;
+          throw err;
+        }
+
+        await moveFileSafe(tempOutMp4, finalMp4Path);
+        producedMp4Paths.push(finalMp4Path);
+        emitLog('stdout', `${pagePrefix}视频已归档：${path.relative(PROJECT_ROOT, finalMp4Path)}`);
+
+        if (options.danmaku) {
+          try {
+            emitLog('stdout', `${pagePrefix}正在下载弹幕 XML…`);
+            const xmlText = await biliApi.downloadDanmakuXml(pageItem.cid, session, controller.signal);
+            await fsp.mkdir(danmakuDir, { recursive: true });
+            const xmlPath = path.join(danmakuDir, `${baseName}${suffix}.xml`);
+            await fsp.writeFile(xmlPath, xmlText, 'utf8');
+            emitLog('stdout', `${pagePrefix}弹幕已归档：${path.relative(PROJECT_ROOT, xmlPath)}`);
+          } catch (dmErr) {
+            if (controller.signal.aborted) throw dmErr;
+            emitLog('stderr', `${pagePrefix}弹幕下载跳过：${cleanOneLine(dmErr.message || String(dmErr))}`);
+          }
+        }
+
+        if (options.subtitle) {
+          try {
+            emitLog('stdout', `${pagePrefix}正在获取字幕列表…`);
+            const subs = await biliApi.getSubtitleList(videoInfo.bvid, pageItem.cid, session, controller.signal);
+            if (subs.length === 0) {
+              emitLog('stdout', `${pagePrefix}该视频暂无可用字幕${session ? '' : '（部分 AI 字幕需先扫码登录）'}`);
+            } else {
+              await fsp.mkdir(subtitlesDir, { recursive: true });
+              for (const sub of subs) {
+                const srtText = await biliApi.downloadSubtitleSrt(sub.url, controller.signal);
+                if (!srtText) continue;
+                const safeLan = sanitizeFileName(sub.lan, 'sub', 24);
+                const srtPath = path.join(subtitlesDir, `${baseName}${suffix}.${safeLan}.srt`);
+                await fsp.writeFile(srtPath, srtText, 'utf8');
+                emitLog('stdout', `${pagePrefix}字幕已归档：${path.relative(PROJECT_ROOT, srtPath)}`);
+              }
+            }
+          } catch (subErr) {
+            if (controller.signal.aborted) throw subErr;
+            emitLog('stderr', `${pagePrefix}字幕下载跳过：${cleanOneLine(subErr.message || String(subErr))}`);
+          }
+        }
+      }
+
+      emitLog('stdout', `[验片] 正在使用 ffprobe 校验 ${producedMp4Paths.length} 个视频产物…`);
+      const files = [];
+      for (const mp4Path of producedMp4Paths) {
+        files.push(await probeFile(mp4Path, ffprobeInfo.path));
+      }
+
+      const bad = files.filter((f) => !f.ok);
+      if (bad.length > 0) {
+        const reasons = [...new Set(bad.flatMap((f) => f.warnings))].join('；');
+        const error = `有 ${bad.length} 个产物未通过验片${reasons ? `：${reasons}` : ''}`;
+        return makeResult({
+          ok: false,
+          status: 'failed',
+          bvid: videoInfo.bvid,
+          message: error,
+          error,
+          exitCode: 1,
+          files,
+          finishedAt: nowIso(),
+        });
       }
 
       return makeResult({
-        ok: status === 'succeeded',
-        status,
-        message,
-        error,
-        needsLogin,
-        loginHint: needsLogin ? LOGIN_HINT : null,
-        exitCode: exitInfo.code,
-        signal: exitInfo.signal || null,
-        pid: childPid,
-        finishedAt: nowIso(),
+        ok: true,
+        status: 'succeeded',
+        bvid: videoInfo.bvid,
+        message: `下载完成，共 ${files.length} 个文件通过验片`,
+        error: null,
+        exitCode: 0,
         files,
+        finishedAt: nowIso(),
       });
     } catch (error) {
+      if (cancelRequested || controller.signal.aborted || (error && error.name === 'AbortError')) {
+        emitLog('stdout', '[取消] 任务已中止');
+        return makeResult({
+          ok: false,
+          status: 'canceled',
+          message: '任务已取消',
+          error: null,
+          exitCode: null,
+          finishedAt: nowIso(),
+        });
+      }
       const message = cleanOneLine(error && error.message ? error.message : String(error));
+      const needsLogin = Boolean(error && error.needsLogin) || looksLikeLoginRequired(message);
+      emitLog('stderr', `[错误] ${message}`);
       return makeResult({
+        ok: false,
+        status: 'failed',
+        message: needsLogin ? LOGIN_HINT : message,
         error: message,
-        message,
-        files: [],
+        needsLogin,
+        loginHint: needsLogin ? LOGIN_HINT : null,
+        exitCode: 1,
         finishedAt: nowIso(),
       });
     } finally {
       settled = true;
-      if (forceKillTimer) {
-        clearTimeout(forceKillTimer);
-        forceKillTimer = null;
-      }
-      if (canCleanup && !cleanupCalled) {
-        try { await cleanupOnce(); } catch (_) { /* best effort */ }
+      activePid = null;
+      try {
+        await fsp.rm(tempDir, { recursive: true, force: true });
+      } catch (_) {
+        // Best-effort temp cleanup.
       }
     }
   })();
@@ -1207,7 +1170,8 @@ function runDownloadTask(request, hooks = {}) {
     if (settled) return false;
     if (cancelRequested) return true;
     cancelRequested = true;
-    if (child && childPid && !childClosed) startWslCancel();
+    controller.abort();
+    if (activePid) killProcessTree(activePid);
     return true;
   }
 
@@ -1217,7 +1181,7 @@ function runDownloadTask(request, hooks = {}) {
     isSettled: () => settled,
     wasCanceled: () => cancelRequested,
     get pid() {
-      return childPid;
+      return activePid;
     },
   };
 }
@@ -1226,19 +1190,25 @@ module.exports = {
   PROJECT_ROOT,
   DOWNLOADS_DIR,
   LOGS_DIR,
-  CONFIG_PATH,
   PUBLIC_DIR,
-  WSL_BRIDGE_PATH,
+  TOOLS_DIR,
+  SESSION_PATH,
   SERVICE_NAME,
   HOST,
   PORT,
   LOGIN_HINT,
+  MIN_NODE_VERSION,
   MIN_FFMPEG_VERSION,
-  getEnvironmentInfo,
   ARCHIVE_CATEGORIES,
+  QUALITY_PRESETS,
+  getEnvironmentInfo,
+  getFfmpegInfo,
+  getFfprobeInfo,
+  generateLoginQrCode: biliApi.generateLoginQrCode,
+  pollLoginQrCode: biliApi.pollLoginQrCode,
+  logout: biliApi.logout,
   validateInput,
   normalizeJobOptions,
-  buildBbdArgs,
   snapshotMp4,
   diffSnapshots,
   probeFile,
@@ -1252,9 +1222,4 @@ module.exports = {
   stripAnsi,
   cleanOneLine,
   sleep,
-  toWslPath,
-  detectWslDistro,
-  inspectWslRuntime,
-  getFfprobeInfo,
-  buildWslArgs,
 };

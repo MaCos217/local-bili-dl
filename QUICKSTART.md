@@ -1,67 +1,63 @@
-# 给朋友的上手说明（local-bili-dl）
+# 快速上手指南（local-bili-dl）
 
-Windows 上跑一个本地网页 + Node.js 服务，真正的下载与混流交给 **WSL2 Ubuntu** 里的 **BBDownNext + FFmpeg**。服务只监听 `127.0.0.1:3460`，不向公网开放。零 npm 依赖，不用 `npm install`。
+纯 **Node.js 18+ 原生模块 + 本机 FFmpeg / ffprobe + 浏览器内扫码登录** 的本地 B 站视频下载器。无需 WSL2、无需第三方下载器、零 npm 依赖、不用 `npm install`，服务仅监听本机 `127.0.0.1:3460`。
 
-## 1. 准备环境
+## 1. 准备环境（只需两样）
 
-| 位置 | 需要 |
-| --- | --- |
-| Windows | Node.js 18+；`ffprobe` 在 PATH 中（安装 FFmpeg 时附带，用于验片） |
-| WSL2 Ubuntu | `python3`、`ffmpeg` / `ffprobe`（≥ 5.0）、BBDownNext（实测 v2.3.3） |
+| 依赖 | 要求 | 说明 |
+| --- | --- | --- |
+| **Node.js** | v18.0 或更高版本 | 使用内置 `fetch`、流式下载与 `http` 服务，无需安装任何 npm 包 |
+| **FFmpeg / ffprobe** | 5.0 或更高版本 | 用于音视频无损混流（`-c copy`）与落盘验片；放入系统 `PATH` 或项目 `tools/` 目录即可 |
 
-- 确认 WSL2 与默认发行版：`wsl -l -v`。
-- BBDownNext 用官方 `BBDown-linux-x64` 独立单文件版即可（本项目走 WSL，不用 Windows 版 BBDown）。放进 WSL 并加执行权限：
+在终端执行以下两条命令确认环境就绪：
+
+```bat
+node -v
+ffmpeg -version
+```
+
+> **Windows 快捷安装 FFmpeg**：如果尚未安装，可直接运行 `winget install Gyan.FFmpeg`，安装完成后重新打开终端即可；也可以把 `ffmpeg.exe` 与 `ffprobe.exe` 放到项目根目录下的 `tools/` 文件夹中。
+
+## 2. 启动服务
+
+- **Windows 推荐**：直接双击项目根目录的 `start.bat`（或无黑框后台启动 `start.vbs`），服务就绪后会自动打开浏览器访问 <http://127.0.0.1:3460>。
+- **跨平台命令行**：
 
 ```bash
-mkdir -p ~/.local/bin
-install -m 755 ./BBDown-linux-x64 ~/.local/bin/BBDown
-~/.local/bin/BBDown --version
+node server.js
 ```
 
-程序会自动按顺序查找：`~/.local/bin/BBDown`、`~/.dotnet/tools/BBDown`、`/usr/local/bin/BBDown`、PATH 中的 `BBDown`。装在别处时，启动前用 `BILI_WSL_BBDOWN_PATH` 指定 WSL 内路径。
+停止服务：Windows 下双击 `stop.bat`；命令行启动的直接按 `Ctrl + C`。
 
-## 2. 复制配置文件（必做）
+## 3. 浏览器内扫码登录
 
-```bat
-copy BBDown.config.example BBDown.config
-```
+1. 打开 <http://127.0.0.1:3460>，点击页面右上角的 **「扫码登录」** 按钮。
+2. 使用手机哔哩哔哩 App 扫描弹窗中的二维码并确认登录。
+3. 登录成功后，会话凭据仅保存在项目根目录的 `bili-session.json`（权限 `0600`），前端接口永不回传 Cookie 内容。
+4. 如需切换账号或退出，点击右上角 **「已登录（切换/退出）」** 即可。
 
-> **复制为 `BBDown.config` 后启动。** `BBDown.config` 已被 `.gitignore` 排除，不会进入仓库；`BBDown.config.example` 是不含个人信息的模板。要改画质/编码/内容偏好，编辑复制后的 `BBDown.config`。
+> 未登录也可以以游客模式下载，但高清晰度（1080P+ / 4K / 杜比 / HDR）与部分字幕需要扫码登录后才能获取。
 
-## 3. 登录自己的 B 站账号
+## 4. 下载视频与查看产物
 
-在 Windows 终端扫码登录：
+1. 在左侧输入框粘贴 **BV 号**（如 `BV1...`）、**B 站视频链接** 或 **b23.tv 短链**。
+2. 按需选择 **清晰度偏好**（默认最高 / 4K / 1080P60 / 1080P 高码率 / 1080P / 720P / 480P），以及 **全部选集 / 分 P**、**弹幕（XML）**、**字幕（SRT）**。
+3. 点击 **「加入下载队列」**，右侧实时终端会输出下载与 FFmpeg 混流进度，完成后自动运行 `ffprobe` 校验音画双流并展示详细参数。
+4. 产物自动按类别归档（重名时自动追加 ` (1)` 编号，绝不覆盖已有文件）：
+   - 视频：`downloads/videos/`
+   - 弹幕：`downloads/danmaku/`
+   - 字幕：`downloads/subtitles/`
 
-```bat
-wsl -d Ubuntu -- bash -c "~/.local/bin/BBDown login"
-```
+也可以直接使用命令行：
 
-BBDown 不在 `~/.local/bin/` 时换成实际路径。登录成功后凭据写在 WSL 内 BBDown 可执行文件同目录的 `BBDown.data`（独立单文件版即 `~/.local/bin/BBDown.data`）。**不要把这个文件发给任何人，也不要提交到仓库。**
-
-## 4. 检查环境
-
-在项目目录打开终端：
-
-```bat
+```bash
 node cli.js env
+node cli.js download BV1xxxxxxxxx --danmaku --subtitle --verbose
 ```
 
-确认输出里这些为 `true`：`bbdown.available`、`ffmpeg.available`、`ffmpeg.meetsMinimum`、`ffprobe.available`、`config.exists`、`loggedIn`。若 `loggedIn` 为 `false`，核对 `credentials.path` 是否就是登录写入的位置。`warnings` 数组会直接指出缺什么。
+## 5. 常见问题与安全提示
 
-## 5. 启动与使用
-
-- 双击 `start.bat`（或执行 `node server.js`），浏览器访问 <http://127.0.0.1:3460>。
-- 命令行也能用：`node cli.js download BV号 --verbose`。
-- 停止：运行 `stop.bat`。下载进行中请先在页面点「取消」，再停服务。
-- WSL 默认发行版不是 Ubuntu 时，启动前执行 `set "BILI_WSL_DISTRO=你的发行版名"`。
-
-## 6. 常见问题
-
-- **端口被占用**：先 `stop.bat`；日志在 `logs/server.log`（运行时生成，已被忽略）。
-- **找不到 BBDown**：先确认 `~/.local/bin/BBDown --version` 可执行；不行就用 `BILI_WSL_BBDOWN_PATH` 指向真实路径。
-- **Windows ffprobe 缺失**：把 FFmpeg 的 `bin` 目录加入 PATH 后重开终端，再跑 `node cli.js env`。
-- **Windows 版 BBDown 被 Smart App Control 拦截**：本项目不依赖 Windows 版 BBDown。
-
-## 7. 不要提交或分享
-
-`downloads/`、`logs/`、`BBDown.config`、`BBDown.data*` 以及任何 Cookie / Token / 凭据文件都不要进仓库或发给别人，`.gitignore` 已排除它们。下载内容仅限个人合法使用，请遵守 B 站用户协议与版权规定。更详细的实现与验收记录见 [README.md](README.md)。
+- **端口 3460 被占用**：Windows 下先运行 `stop.bat`，排查日志可查看 `logs/server.log`。
+- **提示找不到 FFmpeg / ffprobe**：确认已将 FFmpeg 的 `bin` 目录加入系统 `PATH` 并重启终端，或将 `ffmpeg.exe` 与 `ffprobe.exe` 放入项目 `tools/` 目录。
+- **隐私与安全**：`bili-session.json`、`downloads/`、`logs/` 均已加入 `.gitignore`。**切勿将 `bili-session.json` 发送给他人或提交到 Git 仓库。**
+- 下载内容仅限个人合法学习与备份使用，请遵守 B 站用户协议及相关版权规定。更多架构与 API 细节见 [README.md](README.md)。
