@@ -57,6 +57,6 @@ node cli.js download BV1xxxxxxxxx --danmaku --subtitle --verbose
 ## 5. 常见问题与安全提示
 
 - **端口 3460 被占用**：Windows 下先运行 `stop.bat`，排查日志可查看 `logs/server.log`。
-- **提示找不到 FFmpeg / ffprobe**：确认已将 FFmpeg 的 `bin` 目录加入系统 `PATH` 并重启终端，或将 `ffmpeg.exe` 与 `ffprobe.exe` 放入项目 `tools/` 目录。
-- **隐私与安全**：`bili-session.json`、`downloads/`、`logs/` 均已加入 `.gitignore`。**切勿将 `bili-session.json` 发送给他人或提交到 Git 仓库。**
+- **提示找不到 FFmpeg / ffprobe**：确认已将 FFmpeg 的 `bin` 目录加入系统 `PATH` 并重启终端，或将 `ffmpeg.exe` 与 `ffprobe.exe` 放入项目 `tools/` 目录；也可以直接在网页左侧 **「FFmpeg 路径 → 更改」** 中手动选择 `ffmpeg.exe` 或其所在目录。
+- **隐私与安全**：`bili-session.json`、`bili-settings.json`、`downloads/`、`logs/` 均已加入 `.gitignore`。**切勿将 `bili-session.json` 发送给他人或提交到 Git 仓库。**
 - 下载内容仅限个人合法学习与备份使用，请遵守 B 站用户协议及相关版权规定。更多架构与 API 细节见 [README.md](README.md)。

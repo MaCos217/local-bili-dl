@@ -43,6 +43,7 @@
     qrPollTimer: null,
     qrPolling: false,
     dirModalOpen: false,
+    ffmpegModalOpen: false,
   };
 
   /* -------------------------------------------------------
@@ -323,6 +324,7 @@
       false,
     );
     syncDownloadDirDisplay(env);
+    syncFfmpegPathDisplay(env);
 
     if (env.loggedIn !== true) {
       loginAlert.hidden = false;
@@ -1218,6 +1220,94 @@
   }
 
   /* -------------------------------------------------------
+     FFmpeg Path Settings Modal
+     ------------------------------------------------------- */
+  function syncFfmpegPathDisplay(env) {
+    const el = $('ffmpeg-path-display');
+    if (!el) return;
+    const ff = env && env.ffmpeg ? env.ffmpeg : {};
+    const customPath = env && env.ffmpegPath ? String(env.ffmpegPath) : '';
+    const isCustom = Boolean(env && env.isCustomFfmpeg && customPath);
+    if (isCustom) {
+      el.textContent = customPath;
+      el.title = `自定义：${customPath}`;
+    } else if (ff.available && ff.path) {
+      el.textContent = '自动检测（可用）';
+      el.title = `自动检测：${ff.path}`;
+    } else {
+      el.textContent = '未找到（点击指定）';
+      el.title = '未检测到 ffmpeg，可手动指定 ffmpeg.exe 路径';
+    }
+  }
+
+  function setFfmpegFeedback(message, tone = '') {
+    const el = $('ffmpeg-feedback');
+    if (!el) return;
+    el.textContent = message || '';
+    el.className = 'form-feedback';
+    if (tone === 'error') el.classList.add('is-error');
+    else if (tone === 'ok') el.classList.add('is-ok');
+  }
+
+  function openFfmpegModal() {
+    store.ffmpegModalOpen = true;
+    $('ffmpeg-modal').hidden = false;
+    setFfmpegFeedback('');
+    const input = $('ffmpeg-path-input');
+    const current = (store.env && store.env.ffmpegPath)
+      || (store.env && store.env.ffmpeg && store.env.ffmpeg.path)
+      || '';
+    input.value = current;
+    input.focus();
+    input.select();
+  }
+
+  function closeFfmpegModal() {
+    store.ffmpegModalOpen = false;
+    $('ffmpeg-modal').hidden = true;
+    setFfmpegFeedback('');
+  }
+
+  async function saveFfmpegPathSetting(pathValue) {
+    $('ffmpeg-save-btn').disabled = true;
+    $('ffmpeg-reset-btn').disabled = true;
+    setFfmpegFeedback('正在校验并保存…');
+    try {
+      const data = await requestJson('/api/settings/ffmpeg-path', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ffmpegPath: pathValue }),
+      });
+      toast(data.isCustomFfmpeg ? '已保存自定义 FFmpeg 路径' : '已恢复自动检测 FFmpeg');
+      closeFfmpegModal();
+      await refreshEnv();
+    } catch (err) {
+      setFfmpegFeedback(`保存失败：${err.message}`, 'error');
+    } finally {
+      $('ffmpeg-save-btn').disabled = false;
+      $('ffmpeg-reset-btn').disabled = false;
+    }
+  }
+
+  async function pickFfmpegBinary() {
+    $('ffmpeg-pick-btn').disabled = true;
+    setFfmpegFeedback('正在打开系统文件选择窗口…');
+    try {
+      const data = await requestJson('/api/settings/pick-ffmpeg', { method: 'POST' });
+      if (data.canceled || !data.path) {
+        setFfmpegFeedback('');
+        return;
+      }
+      $('ffmpeg-path-input').value = data.path;
+      setFfmpegFeedback('已选中文件，点击「保存路径」生效', 'ok');
+    } catch (err) {
+      setFfmpegFeedback(`无法打开选择器：${err.message}`, 'error');
+    } finally {
+      $('ffmpeg-pick-btn').disabled = false;
+    }
+  }
+
+  /* -------------------------------------------------------
      Event Wiring & Boot
      ------------------------------------------------------- */
   $('auth-btn').addEventListener('click', () => openAuthModal(false));
@@ -1247,10 +1337,27 @@
     if (ev.target === $('dir-modal')) closeDirModal();
   });
 
+  $('change-ffmpeg-btn').addEventListener('click', openFfmpegModal);
+  $('ffmpeg-close').addEventListener('click', closeFfmpegModal);
+  $('ffmpeg-cancel-btn').addEventListener('click', closeFfmpegModal);
+  $('ffmpeg-pick-btn').addEventListener('click', pickFfmpegBinary);
+  $('ffmpeg-save-btn').addEventListener('click', () => saveFfmpegPathSetting($('ffmpeg-path-input').value));
+  $('ffmpeg-reset-btn').addEventListener('click', () => saveFfmpegPathSetting(''));
+  $('ffmpeg-path-input').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      saveFfmpegPathSetting($('ffmpeg-path-input').value);
+    }
+  });
+  $('ffmpeg-modal').addEventListener('click', (ev) => {
+    if (ev.target === $('ffmpeg-modal')) closeFfmpegModal();
+  });
+
   document.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape') {
       if (store.qrModalOpen) closeAuthModal();
       if (store.dirModalOpen) closeDirModal();
+      if (store.ffmpegModalOpen) closeFfmpegModal();
     }
   });
 

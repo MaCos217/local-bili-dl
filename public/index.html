@@ -209,6 +209,14 @@
                 </div>
                 <button type="button" id="change-dir-btn" class="btn btn-xs btn-ghost">更改</button>
               </div>
+
+              <div class="option-row dir-row">
+                <div class="dir-info">
+                  <span class="option-name">FFmpeg 路径</span>
+                  <span id="ffmpeg-path-display" class="dir-value mono" title="自动检测（tools/ 或系统 PATH）">自动检测</span>
+                </div>
+                <button type="button" id="change-ffmpeg-btn" class="btn btn-xs btn-ghost">更改</button>
+              </div>
             </div>
 
             <div class="composer-footer">
@@ -394,6 +402,38 @@
             <div class="modal-actions-right">
               <button type="button" id="dir-cancel-btn" class="btn btn-sm btn-ghost">取消</button>
               <button type="button" id="dir-save-btn" class="btn btn-sm btn-primary">保存路径</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- FFmpeg Path Modal -->
+  <div id="ffmpeg-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="ffmpeg-modal-title" hidden>
+    <div class="modal-dialog modal-dialog-wide">
+      <div class="modal-head">
+        <h2 id="ffmpeg-modal-title" class="modal-title">设置 FFmpeg 路径</h2>
+        <button type="button" id="ffmpeg-close" class="modal-close" aria-label="关闭弹窗">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 6 6 18"/>
+            <path d="m6 6 12 12"/>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="dir-modal-body">
+          <p class="qr-hint">可直接选择 <span class="mono">ffmpeg.exe</span>，或填写包含 <span class="mono">ffmpeg</span> 的目录路径（同目录的 <span class="mono">ffprobe</span> 会自动识别）。设置仅存于本机 <span class="mono">bili-settings.json</span>。</p>
+          <div class="dir-input-row">
+            <input id="ffmpeg-path-input" type="text" class="url-input" autocomplete="off" spellcheck="false" placeholder="例如 D:\Tools\ffmpeg\bin\ffmpeg.exe 或所在目录">
+            <button type="button" id="ffmpeg-pick-btn" class="btn btn-sm">选择文件…</button>
+          </div>
+          <div id="ffmpeg-feedback" class="form-feedback" role="status" aria-live="polite"></div>
+          <div class="modal-actions dir-modal-actions">
+            <button type="button" id="ffmpeg-reset-btn" class="btn btn-sm btn-ghost">自动检测（默认）</button>
+            <div class="modal-actions-right">
+              <button type="button" id="ffmpeg-cancel-btn" class="btn btn-sm btn-ghost">取消</button>
+              <button type="button" id="ffmpeg-save-btn" class="btn btn-sm btn-primary">保存路径</button>
             </div>
           </div>
         </div>

@@ -757,6 +757,32 @@ async function handleRequest(req, res) {
     return;
   }
 
+  if (pathname === '/api/settings/ffmpeg-path') {
+    if (req.method !== 'POST') return methodNotAllowed(res, ['POST']);
+    const body = await readJsonBody(req, 16 * 1024);
+    try {
+      const saved = bili.saveFfmpegPath(body.ffmpegPath);
+      const [ffmpeg, ffprobe] = await Promise.all([bili.getFfmpegInfo(), bili.getFfprobeInfo()]);
+      log('INFO', `FFmpeg 路径已更新：isCustomFfmpeg=${saved.isCustomFfmpeg}`);
+      sendJson(res, 200, { ok: true, ...saved, ffmpeg, ffprobe });
+    } catch (error) {
+      sendError(res, 400, error.code || 'INVALID_PATH', bili.cleanOneLine(error.message || String(error)));
+    }
+    return;
+  }
+
+  if (pathname === '/api/settings/pick-ffmpeg') {
+    if (req.method !== 'POST') return methodNotAllowed(res, ['POST']);
+    try {
+      const picked = await bili.pickFfmpegBinary();
+      sendJson(res, 200, { ok: true, ...picked });
+    } catch (error) {
+      const status = error.code === 'UNSUPPORTED_PLATFORM' ? 400 : 500;
+      sendError(res, status, error.code || 'PICK_FAILED', bili.cleanOneLine(error.message || String(error)));
+    }
+    return;
+  }
+
   if (pathname === '/api/jobs') {
     if (req.method === 'GET') {
       sendJson(res, 200, { ok: true, jobs: [...jobOrder].reverse().map((id) => publicJob(jobs.get(id))).filter(Boolean) });

@@ -138,7 +138,33 @@ function findInDirs(dirs, names) {
   return null;
 }
 
+function resolveBinaryFromCustomPath(customPath, name) {
+  if (!customPath || typeof customPath !== 'string') return null;
+  const trimmed = customPath.trim();
+  if (!trimmed || trimmed.includes('\0') || !path.isAbsolute(trimmed)) return null;
+  const resolved = path.resolve(trimmed);
+  const names = process.platform === 'win32' ? [`${name}.exe`, name] : [name];
+  try {
+    const stat = fs.statSync(resolved);
+    if (stat.isDirectory()) {
+      return findInDirs([resolved, path.join(resolved, 'bin')], names);
+    }
+    if (stat.isFile()) {
+      if (name === 'ffmpeg') return resolved;
+      return findInDirs([path.dirname(resolved)], names);
+    }
+  } catch (_) {
+    return null;
+  }
+  return null;
+}
+
 function findBinary(name) {
+  const customFfmpeg = readRawSettings().ffmpegPath;
+  if (customFfmpeg) {
+    const customHit = resolveBinaryFromCustomPath(customFfmpeg, name);
+    if (customHit) return customHit;
+  }
   const names = process.platform === 'win32' ? [`${name}.exe`, name] : [name];
   const localDirs = [TOOLS_DIR, path.join(TOOLS_DIR, 'bin')];
   const localHit = findInDirs(localDirs, names);
@@ -306,27 +332,52 @@ async function getFfprobeInfo() {
   };
 }
 
-function readSettings() {
+function readRawSettings() {
+  const result = { downloadDir: null, ffmpegPath: null };
   try {
     const raw = fs.readFileSync(SETTINGS_PATH, 'utf8');
     const parsed = JSON.parse(raw);
     const dir = parsed && typeof parsed.downloadDir === 'string' ? parsed.downloadDir.trim() : '';
     if (dir && !dir.includes('\0') && path.isAbsolute(dir)) {
       const resolved = path.resolve(dir);
-      const isDefault = resolved.toLowerCase() === DEFAULT_DOWNLOADS_DIR.toLowerCase();
-      return {
-        downloadDir: resolved,
-        defaultDownloadDir: DEFAULT_DOWNLOADS_DIR,
-        isCustom: !isDefault,
-      };
+      if (resolved.toLowerCase() !== DEFAULT_DOWNLOADS_DIR.toLowerCase()) {
+        result.downloadDir = resolved;
+      }
+    }
+    const ff = parsed && typeof parsed.ffmpegPath === 'string' ? parsed.ffmpegPath.trim() : '';
+    if (ff && !ff.includes('\0') && path.isAbsolute(ff)) {
+      result.ffmpegPath = path.resolve(ff);
     }
   } catch (_) {
     // Missing or invalid settings file falls back to default.
   }
+  return result;
+}
+
+function writeRawSettings(next) {
+  const payload = {};
+  if (next.downloadDir) payload.downloadDir = next.downloadDir;
+  if (next.ffmpegPath) payload.ffmpegPath = next.ffmpegPath;
+  if (Object.keys(payload).length === 0) {
+    try {
+      fs.unlinkSync(SETTINGS_PATH);
+    } catch (error) {
+      if (error && error.code !== 'ENOENT') throw error;
+    }
+    return;
+  }
+  payload.updatedAt = nowIso();
+  fs.writeFileSync(SETTINGS_PATH, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+}
+
+function readSettings() {
+  const raw = readRawSettings();
   return {
-    downloadDir: DEFAULT_DOWNLOADS_DIR,
+    downloadDir: raw.downloadDir || DEFAULT_DOWNLOADS_DIR,
     defaultDownloadDir: DEFAULT_DOWNLOADS_DIR,
-    isCustom: false,
+    isCustom: Boolean(raw.downloadDir),
+    ffmpegPath: raw.ffmpegPath || null,
+    isCustomFfmpeg: Boolean(raw.ffmpegPath),
   };
 }
 
@@ -335,17 +386,10 @@ function getDownloadsDir() {
 }
 
 function saveDownloadDir(rawPath) {
+  const current = readRawSettings();
   if (rawPath === null || rawPath === undefined || (typeof rawPath === 'string' && !rawPath.trim())) {
-    try {
-      fs.unlinkSync(SETTINGS_PATH);
-    } catch (error) {
-      if (error && error.code !== 'ENOENT') throw error;
-    }
-    return {
-      downloadDir: DEFAULT_DOWNLOADS_DIR,
-      defaultDownloadDir: DEFAULT_DOWNLOADS_DIR,
-      isCustom: false,
-    };
+    writeRawSettings({ ...current, downloadDir: null });
+    return readSettings();
   }
   if (typeof rawPath !== 'string') {
     const err = new Error('下载路径必须是字符串');
@@ -383,17 +427,40 @@ function saveDownloadDir(rawPath) {
   }
 
   const isDefault = resolved.toLowerCase() === DEFAULT_DOWNLOADS_DIR.toLowerCase();
-  if (isDefault) {
-    try { fs.unlinkSync(SETTINGS_PATH); } catch (_) { /* ignore */ }
-  } else {
-    const payload = { downloadDir: resolved, updatedAt: nowIso() };
-    fs.writeFileSync(SETTINGS_PATH, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+  writeRawSettings({ ...current, downloadDir: isDefault ? null : resolved });
+  return readSettings();
+}
+
+function saveFfmpegPath(rawPath) {
+  const current = readRawSettings();
+  if (rawPath === null || rawPath === undefined || (typeof rawPath === 'string' && !rawPath.trim())) {
+    writeRawSettings({ ...current, ffmpegPath: null });
+    return readSettings();
   }
-  return {
-    downloadDir: resolved,
-    defaultDownloadDir: DEFAULT_DOWNLOADS_DIR,
-    isCustom: !isDefault,
-  };
+  if (typeof rawPath !== 'string') {
+    const err = new Error('FFmpeg 路径必须是字符串');
+    err.code = 'INVALID_PATH';
+    throw err;
+  }
+  const trimmed = rawPath.trim().replace(/^"|"$/g, '');
+  if (trimmed.includes('\0')) {
+    const err = new Error('FFmpeg 路径包含非法字符');
+    err.code = 'INVALID_PATH';
+    throw err;
+  }
+  if (!path.isAbsolute(trimmed)) {
+    const err = new Error('请输入完整的绝对路径（例如 D:\\Tools\\ffmpeg\\bin\\ffmpeg.exe）');
+    err.code = 'INVALID_PATH';
+    throw err;
+  }
+  const resolvedExe = resolveBinaryFromCustomPath(trimmed, 'ffmpeg');
+  if (!resolvedExe) {
+    const err = new Error('指定路径下未找到 ffmpeg 可执行文件（可直接选择 ffmpeg.exe 或包含它的目录）');
+    err.code = 'INVALID_PATH';
+    throw err;
+  }
+  writeRawSettings({ ...current, ffmpegPath: resolvedExe });
+  return readSettings();
 }
 
 async function pickDownloadDirectory() {
@@ -402,15 +469,20 @@ async function pickDownloadDirectory() {
     const psScript = [
       '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;',
       'Add-Type -AssemblyName System.Windows.Forms;',
+      '[System.Windows.Forms.Application]::EnableVisualStyles();',
       '$owner = New-Object System.Windows.Forms.Form;',
       '$owner.TopMost = $true;',
-      '$dlg = New-Object System.Windows.Forms.FolderBrowserDialog;',
-      '$dlg.Description = "选择 B 站视频下载保存目录";',
-      '$dlg.ShowNewFolderButton = $true;',
-      'if ($env:BILI_INITIAL_DIR -and (Test-Path -LiteralPath $env:BILI_INITIAL_DIR)) { $dlg.SelectedPath = $env:BILI_INITIAL_DIR }',
+      '$dlg = New-Object System.Windows.Forms.OpenFileDialog;',
+      '$dlg.Title = "选择 B 站视频下载保存目录（进入目标文件夹后点击打开）";',
+      '$dlg.ValidateNames = $false;',
+      '$dlg.CheckFileExists = $false;',
+      '$dlg.CheckPathExists = $true;',
+      '$dlg.Filter = "文件夹|*.this.directory";',
+      '$dlg.FileName = "选择此文件夹";',
+      'if ($env:BILI_INITIAL_DIR -and (Test-Path -LiteralPath $env:BILI_INITIAL_DIR)) { $dlg.InitialDirectory = $env:BILI_INITIAL_DIR }',
       '$res = $dlg.ShowDialog($owner);',
       '$owner.Dispose();',
-      'if ($res -eq [System.Windows.Forms.DialogResult]::OK -and $dlg.SelectedPath) { Write-Output $dlg.SelectedPath }',
+      'if ($res -eq [System.Windows.Forms.DialogResult]::OK -and $dlg.FileName) { $dir = [System.IO.Path]::GetDirectoryName($dlg.FileName); if ($dir) { Write-Output $dir } }',
     ].join(' ');
     const run = await spawnCapture(
       'powershell.exe',
@@ -434,6 +506,52 @@ async function pickDownloadDirectory() {
     return { canceled: false, path: path.resolve(picked) };
   }
   const err = new Error('当前系统请直接手动输入完整文件夹路径');
+  err.code = 'UNSUPPORTED_PLATFORM';
+  throw err;
+}
+
+async function pickFfmpegBinary() {
+  const currentBin = findBinary('ffmpeg');
+  const initialDir = currentBin ? path.dirname(currentBin) : PROJECT_ROOT;
+  if (process.platform === 'win32') {
+    const psScript = [
+      '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;',
+      'Add-Type -AssemblyName System.Windows.Forms;',
+      '[System.Windows.Forms.Application]::EnableVisualStyles();',
+      '$owner = New-Object System.Windows.Forms.Form;',
+      '$owner.TopMost = $true;',
+      '$dlg = New-Object System.Windows.Forms.OpenFileDialog;',
+      '$dlg.Title = "选择 ffmpeg.exe 可执行文件";',
+      '$dlg.CheckFileExists = $true;',
+      '$dlg.CheckPathExists = $true;',
+      '$dlg.Filter = "FFmpeg 可执行文件 (ffmpeg*.exe)|ffmpeg*.exe|可执行文件 (*.exe)|*.exe|所有文件 (*.*)|*.*";',
+      'if ($env:BILI_INITIAL_DIR -and (Test-Path -LiteralPath $env:BILI_INITIAL_DIR)) { $dlg.InitialDirectory = $env:BILI_INITIAL_DIR }',
+      '$res = $dlg.ShowDialog($owner);',
+      '$owner.Dispose();',
+      'if ($res -eq [System.Windows.Forms.DialogResult]::OK -and $dlg.FileName) { Write-Output $dlg.FileName }',
+    ].join(' ');
+    const run = await spawnCapture(
+      'powershell.exe',
+      ['-NoProfile', '-STA', '-Command', psScript],
+      { timeoutMs: 180000, env: { ...process.env, BILI_INITIAL_DIR: initialDir } },
+    );
+    if (run.error) throw new Error(`无法打开文件选择器：${cleanOneLine(run.error.message)}`);
+    const picked = (run.stdout || '').trim();
+    if (!picked) return { canceled: true, path: null };
+    return { canceled: false, path: path.resolve(picked) };
+  }
+  if (process.platform === 'darwin') {
+    const run = await spawnCapture(
+      'osascript',
+      ['-e', 'POSIX path of (choose file with prompt "选择 ffmpeg 可执行文件")'],
+      { timeoutMs: 180000 },
+    );
+    if (run.code !== 0) return { canceled: true, path: null };
+    const picked = (run.stdout || '').trim();
+    if (!picked) return { canceled: true, path: null };
+    return { canceled: false, path: path.resolve(picked) };
+  }
+  const err = new Error('当前系统请直接手动输入 ffmpeg 完整路径');
   err.code = 'UNSUPPORTED_PLATFORM';
   throw err;
 }
@@ -465,6 +583,8 @@ async function getEnvironmentInfo() {
     downloadDir: settings.downloadDir,
     defaultDownloadDir: settings.defaultDownloadDir,
     isCustomDownloadDir: settings.isCustom,
+    ffmpegPath: settings.ffmpegPath,
+    isCustomFfmpeg: settings.isCustomFfmpeg,
     session: {
       exists: session.exists,
       updatedAt: session.updatedAt,
@@ -1363,7 +1483,9 @@ module.exports = {
   readSettings,
   getDownloadsDir,
   saveDownloadDir,
+  saveFfmpegPath,
   pickDownloadDirectory,
+  pickFfmpegBinary,
   getEnvironmentInfo,
   getFfmpegInfo,
   getFfprobeInfo,
