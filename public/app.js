@@ -1,0 +1,1050 @@
+(() => {
+  'use strict';
+
+  const $ = (id) => document.getElementById(id);
+
+  const TERMINAL_STATES = new Set(['succeeded', 'failed', 'canceled']);
+  const STATUS_LABELS = Object.freeze({
+    queued: '排队中',
+    running: '下载中',
+    succeeded: '已完成',
+    failed: '失败',
+    canceled: '已取消',
+  });
+  const BVID_PATTERN = /^BV1[1-9A-HJ-NP-Za-km-z]{9}$/;
+  const LOG_CAP = 1500;
+
+  const store = {
+    env: null,
+    offline: false,
+    drawerOpen: false,
+    jobs: new Map(),
+    order: [],
+    selectedId: null,
+    streams: new Map(),
+    streamState: new Map(), // 'connecting' | 'open' | 'reconnecting' | 'closed'
+    lastEventId: new Map(),
+    doneIds: new Set(),
+    logs: new Map(),
+    autoScroll: true,
+    refreshingJobs: false,
+    toastTimer: null,
+  };
+
+  /* -------------------------------------------------------
+     Formatting & Pure Utilities
+     ------------------------------------------------------- */
+  const str = (val, fallback = '') => (val === null || val === undefined || val === '' ? fallback : String(val));
+  const shortId = (id) => String(id || '').slice(0, 8);
+
+  function isNetworkFailure(err) {
+    if (!err) return false;
+    const msg = String(err.message || err);
+    return err.name === 'TypeError' || /Failed to fetch|NetworkError|fetch failed|Load failed/i.test(msg);
+  }
+
+  function formatTimestamp(iso) {
+    if (!iso) return '—';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '—';
+    return d.toLocaleString('zh-CN', {
+      hour12: false,
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+  }
+
+  function formatClock(date = new Date()) {
+    return date.toLocaleTimeString('zh-CN', { hour12: false });
+  }
+
+  function formatBytes(bytes) {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n < 0) return '未知';
+    if (n < 1024) return `${n} B`;
+    const units = ['KB', 'MB', 'GB', 'TB'];
+    let v = n / 1024;
+    let i = 0;
+    while (v >= 1024 && i < units.length - 1) {
+      v /= 1024;
+      i += 1;
+    }
+    return `${v.toFixed(v >= 100 ? 0 : 2)} ${units[i]}`;
+  }
+
+  function formatDuration(seconds) {
+    const n = Number(seconds);
+    if (!Number.isFinite(n) || n <= 0) return '未知';
+    const total = Math.round(n);
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    const pad = (x) => String(x).padStart(2, '0');
+    return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+  }
+
+  function estimateBitrate(bytes, seconds) {
+    const size = Number(bytes);
+    const dur = Number(seconds);
+    if (!Number.isFinite(size) || !Number.isFinite(dur) || size <= 0 || dur <= 0) return null;
+    const kbps = (size * 8) / dur / 1000;
+    return kbps >= 1000 ? `≈ ${(kbps / 1000).toFixed(2)} Mbps` : `≈ ${Math.round(kbps)} kbps`;
+  }
+
+  function archiveCategory(filePath) {
+    const norm = String(filePath || '').replace(/\\/g, '/').toLowerCase();
+    if (norm.includes('/downloads/videos/')) return 'videos/';
+    if (norm.includes('/downloads/danmaku/')) return 'danmaku/';
+    if (norm.includes('/downloads/subtitles/')) return 'subtitles/';
+    return null;
+  }
+
+  function baseName(filePath) {
+    return String(filePath || '').split(/[\\/]/).pop() || '未命名文件';
+  }
+
+  function checkInputBasic(raw) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return { ok: false, message: '请输入 B站视频链接或 BV 号' };
+    if (trimmed.length > 2048) return { ok: false, message: '输入过长（最多 2048 个字符）' };
+    if (/[\u0000-\u001f\u007f\s]/.test(trimmed)) {
+      return { ok: false, message: '输入中不能包含空白或控制字符' };
+    }
+    if (BVID_PATTERN.test(trimmed) || trimmed.includes('/')) {
+      return { ok: true };
+    }
+    return { ok: false, message: '请输入有效的 BV 号（BV1 开头 12 位）或视频链接' };
+  }
+
+  /* -------------------------------------------------------
+     API Helpers (Strictly Relative Paths)
+     ------------------------------------------------------- */
+  async function requestJson(path, options = {}) {
+    const headers = { Accept: 'application/json', ...(options.headers || {}) };
+    const response = await fetch(path, { ...options, headers });
+    const data = await response.json().catch(() => null);
+    if (!response.ok || !data || !data.ok) {
+      const msg = data && data.error && data.error.message ? data.error.message : `HTTP ${response.status}`;
+      const err = new Error(msg);
+      err.status = response.status;
+      err.code = data && data.error ? data.error.code : null;
+      throw err;
+    }
+    return data;
+  }
+
+  /* -------------------------------------------------------
+     UI Feedback Helpers
+     ------------------------------------------------------- */
+  function toast(message, isError = false) {
+    const el = $('toast');
+    el.textContent = message;
+    el.className = `toast is-open${isError ? ' is-error' : ''}`;
+    if (store.toastTimer) clearTimeout(store.toastTimer);
+    store.toastTimer = setTimeout(() => {
+      el.classList.remove('is-open');
+    }, 2500);
+  }
+
+  function setFormFeedback(message, tone = '') {
+    const el = $('form-feedback');
+    el.textContent = message || '';
+    el.className = 'form-feedback';
+    if (tone === 'error') el.classList.add('is-error');
+    else if (tone === 'ok') el.classList.add('is-ok');
+  }
+
+  function setQueueNotice(message, isError = false) {
+    const el = $('queue-notice');
+    if (!message) {
+      el.hidden = true;
+      el.textContent = '';
+      el.className = 'queue-notice';
+      return;
+    }
+    el.hidden = false;
+    el.textContent = message;
+    el.className = `queue-notice${isError ? ' is-error' : ''}`;
+  }
+
+  function setOfflineState(offline, reason = '') {
+    store.offline = offline;
+    const bar = $('offline-alert');
+    bar.hidden = !offline;
+    if (offline) {
+      $('offline-text').textContent = reason
+        ? `无法连接本地服务（127.0.0.1:3460）：${reason}。请确认已通过 start.vbs 或 start.bat 启动服务。`
+        : '无法连接本地服务（127.0.0.1:3460）。请确认已通过 start.vbs 或 start.bat 启动服务。';
+    }
+  }
+
+  function makeEl(tag, className, textContent) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (textContent !== undefined) node.textContent = textContent;
+    return node;
+  }
+
+  function makeActionButton(label, className, action, dataset, disabled = false) {
+    const btn = makeEl('button', className, label);
+    btn.type = 'button';
+    btn.dataset.action = action;
+    if (dataset) Object.assign(btn.dataset, dataset);
+    btn.disabled = disabled;
+    return btn;
+  }
+
+  /* -------------------------------------------------------
+     Environment Telemetry & Drawer Rendering
+     ------------------------------------------------------- */
+  function makeTelemetryItem(key, val, dotClass) {
+    const item = makeEl('span', 'telemetry-item');
+    const dot = makeEl('span', `dot ${dotClass}`);
+    dot.setAttribute('aria-hidden', 'true');
+    item.append(dot, makeEl('span', 'telemetry-key', key), makeEl('span', 'telemetry-val', val));
+    return item;
+  }
+
+  function addEnvRow(dl, label, value, mono = true) {
+    const wrap = makeEl('div', 'env-row');
+    const dt = makeEl('dt', '', label);
+    const dd = makeEl('dd', mono ? 'mono' : '', value);
+    wrap.append(dt, dd);
+    dl.append(wrap);
+  }
+
+  function renderEnvironment(env, isOffline = false) {
+    store.env = env || null;
+    const bar = $('telemetry-bar');
+    const dl = $('env-grid');
+    bar.replaceChildren();
+    dl.replaceChildren();
+
+    const loginAlert = $('login-alert');
+    const envAlert = $('env-alert');
+
+    if (isOffline) {
+      bar.append(
+        makeTelemetryItem('服务', '离线', 'err'),
+        makeTelemetryItem('BBDownNext', '—', 'cancel'),
+        makeTelemetryItem('FFmpeg', '—', 'cancel'),
+        makeTelemetryItem('ffprobe', '—', 'cancel'),
+        makeTelemetryItem('BBDown.config', '—', 'cancel'),
+        makeTelemetryItem('BBDown.data', '—', 'cancel'),
+      );
+      addEnvRow(dl, '连接状态', '本地服务离线，无法访问 /api/env', false);
+      loginAlert.hidden = true;
+      envAlert.hidden = true;
+      return;
+    }
+
+    if (!env) {
+      bar.append(makeTelemetryItem('环境状态', '读取失败', 'err'));
+      addEnvRow(dl, '状态', '读取失败', false);
+      loginAlert.hidden = true;
+      return;
+    }
+
+    const bb = env.bbdown || {};
+    const ff = env.ffmpeg || {};
+    const fp = env.ffprobe || {};
+    const cfg = env.config || {};
+    const cred = env.credentials || {};
+    const node = env.node || {};
+
+    const bbDot = bb.available ? 'ok' : (bb.installed ? 'warn' : 'err');
+    const bbVal = bb.available
+      ? `v${str(bb.version, '?').replace(/^v/i, '')}`
+      : (bb.installed ? '不可执行' : '未找到');
+
+    const ffDot = ff.available && ff.meetsMinimum ? 'ok' : (ff.available ? 'warn' : 'err');
+    const ffVal = ff.available
+      ? `${str(ff.version, '?')} ${ff.meetsMinimum ? '(≥5.0)' : '(<5.0)'}`
+      : '不可用';
+
+    const fpDot = fp.available ? 'ok' : 'err';
+    const fpVal = fp.available ? str(fp.version, '可用') : '不可用';
+
+    const cfgDot = cfg.exists ? 'ok' : 'err';
+    const cfgVal = cfg.exists ? '就绪' : '缺失';
+
+    const loginDot = env.loggedIn === true ? 'ok' : 'warn';
+    const loginVal = env.loggedIn === true ? '已检测到凭据' : '未登录';
+
+    bar.append(
+      makeTelemetryItem('BBDownNext', bbVal, bbDot),
+      makeTelemetryItem('FFmpeg', ffVal, ffDot),
+      makeTelemetryItem('ffprobe', fpVal, fpDot),
+      makeTelemetryItem('BBDown.config', cfgVal, cfgDot),
+      makeTelemetryItem('BBDown.data', loginVal, loginDot),
+    );
+    if (env.wslDistro) {
+      bar.append(makeTelemetryItem('WSL', env.wslDistro, env.wslError ? 'warn' : 'cyan'));
+    }
+
+    const bbDetail = bb.available
+      ? `${str(bb.name, 'BBDownNext')} ${str(bb.version, '未知')}（可执行）`
+      : (bb.installed
+        ? `${str(bb.name, 'BBDownNext')} ${str(bb.version, '未知')}（已安装但不可执行）`
+        : '未找到 BBDownNext');
+
+    const ffDetail = ff.available
+      ? `${str(ff.version, '未知')}（${ff.meetsMinimum ? '满足 ≥ 5.0' : '低于 5.0 要求'}）`
+      : '不可用';
+
+    addEnvRow(dl, '运行时', `${str(env.runtime, 'wsl2')}${env.wslDistro ? ` · ${env.wslDistro}` : ''}${env.wslVersion ? ` (WSL${env.wslVersion})` : ''}`);
+    addEnvRow(dl, 'BBDownNext', bbDetail, false);
+    addEnvRow(dl, 'BBDown 路径', str(bb.path, '未找到'));
+    addEnvRow(dl, 'FFmpeg', ffDetail, false);
+    addEnvRow(dl, 'FFmpeg 路径', str(ff.path, '未知'));
+    addEnvRow(dl, 'ffprobe', fp.available ? `${str(fp.version, '未知')}（可用）` : '不可用', false);
+    addEnvRow(dl, 'BBDown.config', cfg.exists ? str(cfg.path, '存在') : '缺失');
+    addEnvRow(dl, '登录凭据', env.loggedIn === true ? '已检测到 BBDown.data（仅检查存在）' : '未检测到登录凭据', false);
+    addEnvRow(dl, '凭据路径', str(cred.path, '未知'));
+    if (node.version) addEnvRow(dl, 'Node.js', node.version);
+
+    if (env.loggedIn !== true) {
+      loginAlert.hidden = false;
+      $('login-alert-text').textContent = `未检测到登录凭据。${str(env.loginHint, '请在 WSL2 中手动执行一次 BBDown login 扫码登录')}。请勿外传 BBDown.data。`;
+    } else {
+      loginAlert.hidden = true;
+    }
+
+    const issues = [];
+    if (env.wslError) issues.push(`WSL2 运行时异常：${env.wslError}`);
+    if (bb.installed && !bb.available) issues.push(`BBDownNext 当前不可执行：${str(bb.error, '未知原因')}`);
+    else if (!bb.installed) issues.push(str(bb.error, '未找到 BBDownNext'));
+    if (!ff.available || !ff.meetsMinimum) issues.push(`FFmpeg 不可用或低于 5.0：${str(ff.error, str(ff.version, '未知'))}`);
+    if (!fp.available) issues.push(`ffprobe 不可用：${str(fp.error, '未知')}`);
+    if (!cfg.exists) issues.push('缺少 BBDown.config');
+
+    if (issues.length > 0) {
+      envAlert.hidden = false;
+      $('env-alert-text').textContent = issues.join('\n');
+    } else {
+      envAlert.hidden = true;
+    }
+  }
+
+  async function refreshEnv() {
+    $('sync-clock').textContent = '检测中…';
+    $('refresh-env').disabled = true;
+    try {
+      const data = await requestJson('/api/env');
+      setOfflineState(false);
+      renderEnvironment(data, false);
+      $('sync-clock').textContent = `已同步 ${formatClock()}`;
+    } catch (err) {
+      if (isNetworkFailure(err)) {
+        setOfflineState(true, err.message);
+        renderEnvironment(null, true);
+        $('sync-clock').textContent = '服务离线';
+      } else {
+        setOfflineState(false);
+        renderEnvironment(null, false);
+        $('env-alert').hidden = false;
+        $('env-alert-text').textContent = `环境读取失败：${err.message}`;
+        $('sync-clock').textContent = '检测异常';
+      }
+    } finally {
+      $('refresh-env').disabled = false;
+    }
+  }
+
+  /* -------------------------------------------------------
+     Job State Management & Queue Rendering
+     ------------------------------------------------------- */
+  function selectedJob() {
+    return store.selectedId ? store.jobs.get(store.selectedId) : null;
+  }
+
+  function upsertJob(job) {
+    if (!job || !job.id) return;
+    const prev = store.jobs.get(job.id) || {};
+    store.jobs.set(job.id, {
+      ...prev,
+      ...job,
+      options: { ...(job.options || prev.options || {}) },
+      files: Array.isArray(job.files) ? job.files : (prev.files || []),
+    });
+    store.order = [job.id, ...store.order.filter((id) => id !== job.id)];
+  }
+
+  function syncJobList(list) {
+    const alive = new Set();
+    for (const job of list) {
+      if (!job || !job.id) continue;
+      alive.add(job.id);
+      const prev = store.jobs.get(job.id) || {};
+      store.jobs.set(job.id, {
+        ...prev,
+        ...job,
+        options: { ...(job.options || prev.options || {}) },
+        files: Array.isArray(job.files) ? job.files : (prev.files || []),
+      });
+    }
+    store.order = list.filter((j) => j && j.id).map((j) => j.id);
+    for (const id of [...store.jobs.keys()]) {
+      if (alive.has(id)) continue;
+      closeStream(id);
+      store.jobs.delete(id);
+      store.logs.delete(id);
+      store.lastEventId.delete(id);
+      store.doneIds.delete(id);
+    }
+  }
+
+  function makeStatusBadge(status, cancelRequested) {
+    const key = STATUS_LABELS[status] ? status : 'queued';
+    const badge = makeEl('span', `status-badge status-${key}`);
+    const dot = makeEl('span', 'dot');
+    if (key === 'running') dot.classList.add('cyan', 'pulse');
+    else if (key === 'succeeded') dot.classList.add('ok');
+    else if (key === 'failed') dot.classList.add('err');
+    else dot.classList.add('cancel');
+    dot.setAttribute('aria-hidden', 'true');
+
+    const text = key === 'running' && cancelRequested ? '取消中' : STATUS_LABELS[key];
+    badge.append(dot, document.createTextNode(text));
+    return badge;
+  }
+
+  function renderQueue() {
+    const list = $('job-list');
+    list.replaceChildren();
+
+    const total = store.order.length;
+    let active = 0;
+    for (const id of store.order) {
+      const j = store.jobs.get(id);
+      if (j && (j.status === 'queued' || j.status === 'running')) active += 1;
+    }
+    $('job-count').textContent = active > 0 ? `${total} 项 · ${active} 运行中` : `${total} 项`;
+    $('jobs-empty').hidden = total > 0;
+
+    for (const id of store.order) {
+      const job = store.jobs.get(id);
+      if (!job) continue;
+
+      const isSelected = id === store.selectedId;
+      const li = makeEl('li', `job-row${isSelected ? ' is-selected' : ''}`);
+      li.dataset.jobRow = id;
+      li.setAttribute('role', 'listitem');
+
+      const top = makeEl('div', 'job-row-top');
+      const ident = makeEl('div', 'job-row-ident');
+      ident.append(
+        makeStatusBadge(job.status, job.cancelRequested === true),
+        makeEl('span', 'job-shortid', `#${shortId(job.id)}`),
+      );
+      top.append(ident, makeEl('span', 'job-time', formatTimestamp(job.createdAt)));
+      li.append(top);
+
+      const displayTarget = job.bvid && job.input && job.input !== job.bvid
+        ? `${job.bvid} · ${job.input}`
+        : str(job.input, '未知输入');
+      li.append(makeEl('p', 'job-target', displayTarget));
+
+      const tags = makeEl('div', 'job-tags');
+      const opts = job.options || {};
+      tags.append(makeEl('span', 'tag', opts.allPages ? '全部选集 / 分P' : '仅第 1 P'));
+      if (opts.danmaku) tags.append(makeEl('span', 'tag', '弹幕 XML+ASS'));
+      if (opts.subtitle) tags.append(makeEl('span', 'tag', '字幕含 AI'));
+      if (Array.isArray(job.files) && job.files.length > 0) {
+        tags.append(makeEl('span', 'tag tag-files', `${job.files.length} 个产物`));
+      }
+      li.append(tags);
+
+      if (job.message || job.error) {
+        const msgText = job.error && job.error !== job.message
+          ? `${job.message ? `${job.message} · ` : ''}${job.error}`
+          : str(job.message, str(job.error));
+        li.append(makeEl('p', `job-msg-line${job.error ? ' is-error' : ''}`, msgText));
+      }
+
+      const actions = makeEl('div', 'job-actions');
+      actions.append(makeActionButton(
+        isSelected ? '当前查看' : '查看详情',
+        `btn btn-xs${isSelected ? ' btn-selected' : ' btn-ghost'}`,
+        'select',
+        { id },
+        isSelected,
+      ));
+
+      if (job.status === 'queued' || job.status === 'running') {
+        actions.append(makeActionButton(
+          job.cancelRequested ? '取消中…' : '取消任务',
+          'btn btn-xs btn-danger',
+          'cancel',
+          { id },
+          job.cancelRequested === true,
+        ));
+      }
+
+      if (Array.isArray(job.files) && job.files.length > 0) {
+        actions.append(makeActionButton('打开文件夹', 'btn btn-xs btn-ghost', 'open-job', { id }));
+      }
+
+      li.append(actions);
+      list.append(li);
+    }
+  }
+
+  /* -------------------------------------------------------
+     Console Logs & Probe Inspector Rendering
+     ------------------------------------------------------- */
+  function renderSseStatus(job) {
+    const pill = $('sse-pill');
+    const dot = pill.querySelector('.dot');
+    const label = pill.querySelector('.sse-text');
+    if (!job) {
+      pill.hidden = true;
+      return;
+    }
+    pill.hidden = false;
+    dot.className = 'dot';
+    const st = store.streamState.get(job.id);
+    if (TERMINAL_STATES.has(job.status) || store.doneIds.has(job.id)) {
+      dot.classList.add('cancel');
+      label.textContent = '流已结束';
+    } else if (st === 'open') {
+      dot.classList.add('ok', 'pulse');
+      label.textContent = 'SSE 已连接';
+    } else if (st === 'reconnecting') {
+      dot.classList.add('warn', 'pulse');
+      label.textContent = '重连中';
+    } else {
+      dot.classList.add('cyan');
+      label.textContent = '连接中';
+    }
+  }
+
+  function renderLogs() {
+    const pre = $('log-console');
+    const job = selectedJob();
+    $('log-job-id').textContent = job ? `#${shortId(job.id)}` : '';
+    renderSseStatus(job);
+
+    if (!job) {
+      pre.className = 'console-pre is-empty';
+      pre.textContent = '在左侧任务队列中选择一项，实时终端将在此输出 BBDownNext 与 FFmpeg 日志。';
+      $('copy-log').disabled = true;
+      return;
+    }
+
+    const lines = store.logs.get(job.id) || [];
+    if (lines.length === 0) {
+      pre.className = 'console-pre is-empty';
+      pre.textContent = TERMINAL_STATES.has(job.status)
+        ? '该任务没有记录到日志输出。'
+        : '等待任务输出实时日志…';
+      $('copy-log').disabled = true;
+      return;
+    }
+
+    $('copy-log').disabled = false;
+    pre.className = 'console-pre';
+    const frag = document.createDocumentFragment();
+    const visible = lines.slice(-LOG_CAP);
+    for (const entry of visible) {
+      const isErr = entry.stream === 'stderr';
+      const row = makeEl('span', `log-row${isErr ? ' is-stderr' : ''}`);
+      row.append(
+        makeEl('span', 'log-prefix', isErr ? 'ERR' : 'OUT'),
+        document.createTextNode(`${entry.line}\n`),
+      );
+      frag.append(row);
+    }
+    pre.replaceChildren(frag);
+
+    if (store.autoScroll) {
+      pre.scrollTop = pre.scrollHeight;
+    }
+  }
+
+  function makeSpecCell(label, value, tone = '') {
+    const cell = makeEl('div', 'spec-cell');
+    cell.append(
+      makeEl('div', 'spec-label', label),
+      makeEl('div', `spec-val${tone ? ` is-${tone}` : ''}`, value),
+    );
+    return cell;
+  }
+
+  function renderProbeResults() {
+    const container = $('probe-results');
+    const summary = $('probe-summary');
+    container.replaceChildren();
+    const job = selectedJob();
+    $('probe-job-id').textContent = job ? `#${shortId(job.id)}` : '';
+
+    if (!job) {
+      summary.hidden = true;
+      const empty = makeEl('div', 'empty-block');
+      empty.append(
+        makeEl('p', 'empty-title', '尚未选择任务'),
+        makeEl('p', 'empty-desc', '选中任意任务后，将在此展示 ffprobe 音画双流验片参数与归档路径。'),
+      );
+      container.append(empty);
+      return;
+    }
+
+    const parts = [];
+    if (job.status === 'queued') parts.push('排队等待串行执行');
+    else if (job.status === 'running') parts.push(job.cancelRequested ? '正在取消进程组' : '正在下载并混流');
+    if (job.message) parts.push(job.message);
+    if (job.error && job.error !== job.message) parts.push(job.error);
+    if (job.needsLogin && job.loginHint && job.loginHint !== job.error) parts.push(job.loginHint);
+    if (Number.isInteger(job.exitCode)) parts.push(`exitCode=${job.exitCode}`);
+    if (parts.length === 0) parts.push(STATUS_LABELS[job.status] || '暂无摘要');
+
+    summary.hidden = false;
+    summary.className = 'probe-summary';
+    if (job.error) summary.classList.add('is-error');
+    else if (job.status === 'succeeded') summary.classList.add('is-ok');
+    summary.textContent = parts.join(' · ');
+
+    const files = Array.isArray(job.files) ? job.files : [];
+    if (files.length === 0) {
+      const empty = makeEl('div', 'empty-block');
+      if (job.status === 'queued' || job.status === 'running') {
+        empty.append(
+          makeEl('p', 'empty-title', '等待任务结束'),
+          makeEl('p', 'empty-desc', '下载归档完成后将自动调用 Windows ffprobe 进行音画双流校验。'),
+        );
+      } else {
+        empty.append(
+          makeEl('p', 'empty-title', '无可验片的新产物'),
+          makeEl('p', 'empty-desc', '本次任务未检测到新增或变更的 .mp4 文件。'),
+        );
+        const btn = makeActionButton('打开 downloads 目录', 'btn btn-sm btn-ghost', 'open-job', { id: job.id });
+        btn.style.marginTop = '8px';
+        empty.append(btn);
+      }
+      container.append(empty);
+      return;
+    }
+
+    const list = makeEl('div', 'probe-list');
+    for (const file of files) {
+      const item = makeEl('article', `probe-item${file && file.ok ? '' : ' is-error'}`);
+
+      const head = makeEl('div', 'probe-item-head');
+      head.append(makeEl('h3', 'probe-name', baseName(file.path)));
+
+      const badges = makeEl('div', 'probe-badges');
+      const cat = archiveCategory(file.path);
+      if (cat) badges.append(makeEl('span', 'archive-badge', `downloads/${cat}`));
+      badges.append(makeEl(
+        'span',
+        `status-badge ${file.ok ? 'status-succeeded' : 'status-failed'}`,
+        file.ok ? '验片通过' : '验片未通过',
+      ));
+      head.append(badges);
+      item.append(head);
+
+      const grid = makeEl('div', 'spec-grid');
+      let streamLabel = '未知';
+      let streamTone = '';
+      if (typeof file.hasVideo === 'boolean' || typeof file.hasAudio === 'boolean') {
+        if (file.hasVideo && file.hasAudio) {
+          streamLabel = '视频 + 音频';
+          streamTone = 'ok';
+        } else if (file.hasVideo) {
+          streamLabel = '仅视频流';
+          streamTone = 'err';
+        } else if (file.hasAudio) {
+          streamLabel = '仅音频流';
+          streamTone = 'err';
+        } else {
+          streamLabel = '音画缺失';
+          streamTone = 'err';
+        }
+      }
+
+      grid.append(
+        makeSpecCell('音画双流', streamLabel, streamTone),
+        makeSpecCell('分辨率', str(file.resolution, '未知')),
+        makeSpecCell('视频编码', str(file.videoCodec, '未知')),
+        makeSpecCell('音频编码', str(file.audioCodec, '未知')),
+        makeSpecCell('容器格式', str(file.formatName, '未知')),
+        makeSpecCell('时长', formatDuration(file.duration)),
+        makeSpecCell('文件体积', formatBytes(file.size)),
+        makeSpecCell('平均码率', estimateBitrate(file.size, file.duration) || '—'),
+      );
+      item.append(grid);
+
+      if (Array.isArray(file.warnings) && file.warnings.length > 0) {
+        item.append(makeEl('div', 'probe-warn', `告警：${file.warnings.join('；')}`));
+      }
+
+      const pathBar = makeEl('div', 'probe-path-bar');
+      pathBar.append(
+        makeEl('span', 'probe-path', str(file.path, '未知路径')),
+        makeActionButton('打开所在文件夹', 'btn btn-xs btn-ghost', 'open-file', { path: file.path || '' }, !file.path),
+      );
+      item.append(pathBar);
+      list.append(item);
+    }
+
+    container.append(list);
+  }
+
+  function renderSelectedPane() {
+    renderLogs();
+    renderProbeResults();
+  }
+
+  /* -------------------------------------------------------
+     SSE Live Streaming with lastEventId Replay
+     ------------------------------------------------------- */
+  function closeStream(jobId) {
+    const es = store.streams.get(jobId);
+    if (es) {
+      es.close();
+      store.streams.delete(jobId);
+    }
+    store.streamState.set(jobId, 'closed');
+    if (store.selectedId === jobId) renderSseStatus(selectedJob());
+  }
+
+  function onSseMessage(jobId, type, event) {
+    const job = store.jobs.get(jobId);
+    if (!job) {
+      closeStream(jobId);
+      return;
+    }
+
+    const incomingId = Number(event.lastEventId || 0);
+    const seenId = store.lastEventId.get(jobId) || 0;
+    if (incomingId && incomingId <= seenId) return;
+    if (incomingId) store.lastEventId.set(jobId, incomingId);
+
+    let payload;
+    try {
+      payload = JSON.parse(event.data);
+    } catch (_) {
+      return;
+    }
+
+    if (type === 'log') {
+      const arr = store.logs.get(jobId) || [];
+      arr.push({ stream: payload.stream === 'stderr' ? 'stderr' : 'stdout', line: str(payload.line) });
+      if (arr.length > LOG_CAP) arr.splice(0, arr.length - LOG_CAP);
+      store.logs.set(jobId, arr);
+      if (store.selectedId === jobId) renderLogs();
+      return;
+    }
+
+    if (type === 'status') {
+      if (payload.status) job.status = payload.status;
+      if (Object.prototype.hasOwnProperty.call(payload, 'message')) job.message = payload.message;
+      if (Object.prototype.hasOwnProperty.call(payload, 'error')) job.error = payload.error;
+      if (Object.prototype.hasOwnProperty.call(payload, 'cancelRequested')) {
+        job.cancelRequested = payload.cancelRequested === true;
+      }
+      renderQueue();
+      if (store.selectedId === jobId) renderSelectedPane();
+      return;
+    }
+
+    if (type === 'probe') {
+      job.files = Array.isArray(payload.files) ? payload.files : [];
+      renderQueue();
+      if (store.selectedId === jobId) renderProbeResults();
+      return;
+    }
+
+    if (type === 'done') {
+      if (payload.status) job.status = payload.status;
+      if (Object.prototype.hasOwnProperty.call(payload, 'exitCode')) job.exitCode = payload.exitCode;
+      job.needsLogin = payload.needsLogin === true;
+      job.loginHint = payload.loginHint || null;
+      job.message = payload.message || null;
+      job.error = payload.error || null;
+      if (payload.finishedAt) job.finishedAt = payload.finishedAt;
+      if (Array.isArray(payload.files)) job.files = payload.files;
+      store.doneIds.add(jobId);
+      renderQueue();
+      if (store.selectedId === jobId) renderSelectedPane();
+      closeStream(jobId);
+      refreshJobs(false);
+    }
+  }
+
+  function connectStream(jobId) {
+    if (store.streams.has(jobId) || store.doneIds.has(jobId)) return;
+    const lastId = store.lastEventId.get(jobId) || 0;
+    const url = `/api/jobs/${encodeURIComponent(jobId)}/events${lastId > 0 ? `?lastEventId=${lastId}` : ''}`;
+    const es = new EventSource(url);
+    store.streams.set(jobId, es);
+    store.streamState.set(jobId, 'connecting');
+    if (store.selectedId === jobId) renderSseStatus(selectedJob());
+
+    es.onopen = () => {
+      store.streamState.set(jobId, 'open');
+      if (store.selectedId === jobId) renderSseStatus(selectedJob());
+    };
+    for (const type of ['status', 'log', 'probe', 'done']) {
+      es.addEventListener(type, (ev) => onSseMessage(jobId, type, ev));
+    }
+    es.onerror = () => {
+      if (store.doneIds.has(jobId)) {
+        closeStream(jobId);
+      } else {
+        store.streamState.set(jobId, 'reconnecting');
+        if (store.selectedId === jobId) renderSseStatus(selectedJob());
+      }
+    };
+  }
+
+  /* -------------------------------------------------------
+     Actions
+     ------------------------------------------------------- */
+  function selectJob(id) {
+    if (!store.jobs.has(id)) return;
+    store.selectedId = id;
+    renderQueue();
+    renderSelectedPane();
+    if (!store.doneIds.has(id)) connectStream(id);
+  }
+
+  async function refreshJobs(showErrors = true) {
+    if (store.refreshingJobs) return;
+    store.refreshingJobs = true;
+    try {
+      const data = await requestJson('/api/jobs');
+      if (store.offline) setOfflineState(false);
+      syncJobList(Array.isArray(data.jobs) ? data.jobs : []);
+
+      if ((!store.selectedId || !store.jobs.has(store.selectedId)) && store.order.length > 0) {
+        store.selectedId = store.order[0];
+      } else if (store.order.length === 0) {
+        store.selectedId = null;
+      }
+
+      for (const job of store.jobs.values()) {
+        if (!TERMINAL_STATES.has(job.status)) connectStream(job.id);
+      }
+      if (store.selectedId && !store.doneIds.has(store.selectedId)) {
+        connectStream(store.selectedId);
+      }
+
+      renderQueue();
+      renderSelectedPane();
+      if (showErrors) setQueueNotice('');
+    } catch (err) {
+      if (isNetworkFailure(err)) {
+        setOfflineState(true, err.message);
+        if (showErrors) setQueueNotice('本地服务未连接，无法获取任务列表', true);
+      } else if (showErrors) {
+        setQueueNotice(`任务列表刷新失败：${err.message}`, true);
+      }
+    } finally {
+      store.refreshingJobs = false;
+    }
+  }
+
+  async function submitJob(event) {
+    event.preventDefault();
+    const inputEl = $('job-input');
+    const raw = inputEl.value;
+    const verdict = checkInputBasic(raw);
+    if (!verdict.ok) {
+      inputEl.classList.add('is-invalid');
+      inputEl.focus();
+      setFormFeedback(verdict.message, 'error');
+      return;
+    }
+    inputEl.classList.remove('is-invalid');
+
+    const payload = {
+      input: raw,
+      allPages: $('opt-all-pages').checked,
+      danmaku: $('opt-danmaku').checked,
+      subtitle: $('opt-subtitle').checked,
+    };
+
+    $('submit-job').disabled = true;
+    setFormFeedback('正在加入下载队列…');
+    try {
+      const data = await requestJson('/api/jobs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const job = data.job;
+      upsertJob(job);
+      store.logs.set(job.id, []);
+      store.lastEventId.set(job.id, 0);
+      store.doneIds.delete(job.id);
+      selectJob(job.id);
+
+      inputEl.value = '';
+      syncClearButton();
+      setFormFeedback(`已入队 #${shortId(job.id)}`, 'ok');
+      toast(`已加入下载队列 #${shortId(job.id)}`);
+      await refreshJobs(false);
+    } catch (err) {
+      if (isNetworkFailure(err)) {
+        setOfflineState(true, err.message);
+        setFormFeedback('提交失败：无法连接本地服务（127.0.0.1:3460）', 'error');
+      } else {
+        inputEl.classList.add('is-invalid');
+        setFormFeedback(`提交失败：${err.message}`, 'error');
+      }
+    } finally {
+      $('submit-job').disabled = false;
+    }
+  }
+
+  async function cancelJob(id) {
+    setQueueNotice('');
+    try {
+      const data = await requestJson(`/api/jobs/${encodeURIComponent(id)}/cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      upsertJob(data.job);
+      renderQueue();
+      if (store.selectedId === id) renderSelectedPane();
+      toast(`已请求取消 #${shortId(id)}`);
+    } catch (err) {
+      setQueueNotice(`取消失败：${err.message}`, true);
+      toast(`取消失败：${err.message}`, true);
+      await refreshJobs(false);
+    }
+  }
+
+  async function openFolder(payload) {
+    try {
+      const data = await requestJson('/api/open-folder', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      toast(`已打开：${baseName(data.opened)}`);
+    } catch (err) {
+      setQueueNotice(`打开失败：${err.message}`, true);
+      toast(`打开失败：${err.message}`, true);
+    }
+  }
+
+  async function copyLogs() {
+    const job = selectedJob();
+    if (!job) return;
+    const entries = store.logs.get(job.id) || [];
+    if (entries.length === 0) return;
+    const text = entries.map((e) => `[${e.stream}] ${e.line}`).join('\n');
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = makeEl('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.append(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+      }
+      const label = $('copy-log').querySelector('.copy-text');
+      if (label) {
+        label.textContent = '已复制';
+        setTimeout(() => { label.textContent = '复制日志'; }, 1400);
+      }
+      toast('已复制当前任务日志');
+    } catch (_) {
+      toast('复制失败，请手动选中复制', true);
+    }
+  }
+
+  function syncClearButton() {
+    $('clear-input').hidden = !$('job-input').value;
+  }
+
+  function toggleDrawer() {
+    store.drawerOpen = !store.drawerOpen;
+    $('env-drawer').hidden = !store.drawerOpen;
+    const btn = $('toggle-drawer');
+    btn.setAttribute('aria-expanded', String(store.drawerOpen));
+    btn.querySelector('.drawer-label').textContent = store.drawerOpen ? '收起详情' : '环境详情';
+  }
+
+  /* -------------------------------------------------------
+     Event Wiring & Boot
+     ------------------------------------------------------- */
+  $('refresh-env').addEventListener('click', refreshEnv);
+  $('toggle-drawer').addEventListener('click', toggleDrawer);
+  $('retry-offline').addEventListener('click', () => boot());
+  $('refresh-jobs').addEventListener('click', () => refreshJobs(true));
+  $('job-form').addEventListener('submit', submitJob);
+
+  $('job-input').addEventListener('input', () => {
+    syncClearButton();
+    $('job-input').classList.remove('is-invalid');
+    if ($('form-feedback').classList.contains('is-error')) setFormFeedback('');
+  });
+
+  $('clear-input').addEventListener('click', () => {
+    const el = $('job-input');
+    el.value = '';
+    el.classList.remove('is-invalid');
+    setFormFeedback('');
+    syncClearButton();
+    el.focus();
+  });
+
+  $('auto-scroll').addEventListener('change', (ev) => {
+    store.autoScroll = ev.target.checked;
+    if (store.autoScroll) {
+      const pre = $('log-console');
+      pre.scrollTop = pre.scrollHeight;
+    }
+  });
+
+  $('copy-log').addEventListener('click', copyLogs);
+
+  $('job-list').addEventListener('click', (ev) => {
+    const btn = ev.target.closest('button[data-action]');
+    if (btn) {
+      const id = btn.dataset.id;
+      if (btn.dataset.action === 'select') selectJob(id);
+      else if (btn.dataset.action === 'cancel') cancelJob(id);
+      else if (btn.dataset.action === 'open-job') openFolder({ jobId: id });
+      return;
+    }
+    const row = ev.target.closest('[data-job-row]');
+    if (row && row.dataset.jobRow) selectJob(row.dataset.jobRow);
+  });
+
+  $('probe-results').addEventListener('click', (ev) => {
+    const btn = ev.target.closest('button[data-action]');
+    if (!btn) return;
+    if (btn.dataset.action === 'open-file' && btn.dataset.path) {
+      openFolder({ path: btn.dataset.path });
+    } else if (btn.dataset.action === 'open-job' && btn.dataset.id) {
+      openFolder({ jobId: btn.dataset.id });
+    }
+  });
+
+  async function boot() {
+    await Promise.all([refreshEnv(), refreshJobs(true)]);
+  }
+
+  syncClearButton();
+  renderProbeResults();
+  boot();
+
+  setInterval(() => {
+    if (!document.hidden) refreshJobs(false);
+  }, 3000);
+  setInterval(() => {
+    if (!document.hidden) refreshEnv();
+  }, 30000);
+})();

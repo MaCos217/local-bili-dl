@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>B站视频下载器 · local-bili-dl</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <!-- Full-bleed Sticky Desktop Header -->
+  <header class="app-header">
+    <div class="header-inner">
+      <div class="header-bar">
+        <div class="brand">
+          <div class="brand-icon" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 4v11"/>
+              <path d="m7.5 10.5 4.5 4.5 4.5-4.5"/>
+              <path d="M5 19h14"/>
+            </svg>
+          </div>
+          <div class="brand-text">
+            <div class="brand-heading">
+              <h1>B站视频下载器</h1>
+              <span class="brand-badge">local-bili-dl</span>
+            </div>
+            <p class="brand-meta">仅监听 127.0.0.1:3460 · 后端通过 WSL2 (Ubuntu) 调用 BBDownNext + FFmpeg · 任务串行执行</p>
+          </div>
+        </div>
+
+        <div class="header-actions">
+          <span id="sync-clock" class="sync-clock" aria-live="polite">—</span>
+          <button type="button" id="toggle-drawer" class="btn btn-sm btn-ghost" aria-expanded="false" aria-controls="env-drawer">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9"/>
+              <path d="M12 8h.01"/>
+              <path d="M11 12h1v4h1"/>
+            </svg>
+            <span class="drawer-label">环境详情</span>
+          </button>
+          <button type="button" id="refresh-env" class="btn btn-sm">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+              <path d="M21 3v6h-6"/>
+            </svg>
+            刷新环境
+          </button>
+        </div>
+      </div>
+
+      <!-- Compact Single-Row Telemetry Strip -->
+      <div id="telemetry-bar" class="telemetry-bar" aria-label="环境与登录状态">
+        <span class="telemetry-item">
+          <span class="dot cancel" aria-hidden="true"></span>
+          <span class="telemetry-key">状态</span>
+          <span class="telemetry-val">检测中…</span>
+        </span>
+      </div>
+
+      <!-- Expandable Environment Details Drawer -->
+      <div id="env-drawer" class="env-drawer" hidden>
+        <dl id="env-grid" class="env-grid"></dl>
+        <p class="env-footnote">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="11" width="18" height="10" rx="2"/>
+            <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+          </svg>
+          <span>登录凭据仅检查文件是否存在，不读取、不打印、不回传内容；请勿外传 BBDown.data。</span>
+        </p>
+      </div>
+    </div>
+  </header>
+
+  <!-- Contextual Alerts (Offline / Login / Env Errors) -->
+  <div class="alert-stack">
+    <div id="offline-alert" class="alert-bar alert-offline" role="alert" hidden>
+      <div class="alert-content">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 9v4"/>
+          <path d="M12 17h.01"/>
+          <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/>
+        </svg>
+        <span id="offline-text" class="alert-text">无法连接本地服务（127.0.0.1:3460）。</span>
+      </div>
+      <button type="button" id="retry-offline" class="btn btn-sm">立即重试</button>
+    </div>
+
+    <div id="login-alert" class="alert-bar alert-warn" role="alert" hidden>
+      <div class="alert-content">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 9v4"/>
+          <path d="M12 17h.01"/>
+          <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/>
+        </svg>
+        <span id="login-alert-text" class="alert-text"></span>
+      </div>
+    </div>
+
+    <div id="env-alert" class="alert-bar alert-err" role="alert" hidden>
+      <div class="alert-content">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="9"/>
+          <path d="m15 9-6 6"/>
+          <path d="m9 9 6 6"/>
+        </svg>
+        <span id="env-alert-text" class="alert-text"></span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Desktop 2-Column Split Workbench -->
+  <main class="workspace">
+    <!-- Left Column: Composer & Serial Queue -->
+    <div class="pane-stack">
+      <section class="pane" aria-labelledby="composer-title">
+        <div class="section-head">
+          <h2 id="composer-title" class="section-title">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 5v14"/>
+              <path d="M5 12h14"/>
+            </svg>
+            新建下载任务
+          </h2>
+          <span class="section-sub">串行执行</span>
+        </div>
+
+        <div class="composer-body">
+          <form id="job-form" novalidate>
+            <label for="job-input" class="sr-only">B站视频链接或 BV 号</label>
+            <div class="input-shell">
+              <input
+                id="job-input"
+                name="input"
+                class="url-input"
+                type="text"
+                maxlength="2048"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="输入 BV 号（如 BV1...）或 B站视频链接 / 短链"
+              >
+              <button type="button" id="clear-input" class="clear-btn" aria-label="清空输入" hidden>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M18 6 6 18"/>
+                  <path d="m6 6 12 12"/>
+                </svg>
+              </button>
+            </div>
+
+            <div class="options-list" role="group" aria-label="下载选项">
+              <label class="option-row" for="opt-all-pages">
+                <input type="checkbox" id="opt-all-pages" name="allPages">
+                <span class="option-info">
+                  <span class="option-name">全部选集 / 分 P</span>
+                  <span class="option-hint">默认仅第 1 P</span>
+                </span>
+                <span class="switch" aria-hidden="true"></span>
+              </label>
+
+              <label class="option-row" for="opt-danmaku">
+                <input type="checkbox" id="opt-danmaku" name="danmaku">
+                <span class="option-info">
+                  <span class="option-name">同时下载弹幕</span>
+                  <span class="option-hint">XML + ASS</span>
+                </span>
+                <span class="switch" aria-hidden="true"></span>
+              </label>
+
+              <label class="option-row" for="opt-subtitle">
+                <input type="checkbox" id="opt-subtitle" name="subtitle">
+                <span class="option-info">
+                  <span class="option-name">同时下载字幕</span>
+                  <span class="option-hint">含 AI 字幕</span>
+                </span>
+                <span class="switch" aria-hidden="true"></span>
+              </label>
+            </div>
+
+            <div class="composer-footer">
+              <button type="submit" id="submit-job" class="btn btn-primary">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 4v11"/>
+                  <path d="m7.5 10.5 4.5 4.5 4.5-4.5"/>
+                  <path d="M5 19h14"/>
+                </svg>
+                加入下载队列
+              </button>
+              <span id="form-feedback" class="form-feedback" role="status" aria-live="polite"></span>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <section class="pane" aria-labelledby="queue-title">
+        <div class="section-head">
+          <div class="section-title-group">
+            <h2 id="queue-title" class="section-title">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M8 6h13"/>
+                <path d="M8 12h13"/>
+                <path d="M8 18h13"/>
+                <path d="M3 6h.01"/>
+                <path d="M3 12h.01"/>
+                <path d="M3 18h.01"/>
+              </svg>
+              任务列表
+            </h2>
+            <span id="job-count" class="count-pill">0 项</span>
+          </div>
+          <button type="button" id="refresh-jobs" class="btn btn-xs btn-ghost">刷新</button>
+        </div>
+
+        <div id="queue-notice" class="queue-notice" role="status" hidden></div>
+
+        <div id="jobs-empty" class="empty-block">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="16" rx="2"/>
+            <path d="M7 9h10"/>
+            <path d="M7 13h6"/>
+          </svg>
+          <p class="empty-title">暂无下载任务</p>
+          <p class="empty-desc">在上方输入 BV 号或视频链接加入队列。</p>
+        </div>
+
+        <ul id="job-list" class="job-list" aria-label="下载任务队列"></ul>
+      </section>
+    </div>
+
+    <!-- Right Column: Live Console & Probe Inspector -->
+    <div class="pane-stack">
+      <section class="pane" aria-labelledby="console-title">
+        <div class="section-head">
+          <div class="section-title-group">
+            <h2 id="console-title" class="section-title">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m4 17 6-6-6-6"/>
+                <path d="M12 19h8"/>
+              </svg>
+              实时日志
+            </h2>
+            <span id="log-job-id" class="section-sub"></span>
+            <span id="sse-pill" class="sse-pill" hidden>
+              <span class="dot cancel" aria-hidden="true"></span>
+              <span class="sse-text">未连接</span>
+            </span>
+          </div>
+
+          <div class="section-controls">
+            <label class="inline-toggle" for="auto-scroll">
+              <input type="checkbox" id="auto-scroll" checked>
+              <span class="switch" aria-hidden="true"></span>
+              <span>自动滚底</span>
+            </label>
+            <button type="button" id="copy-log" class="btn btn-xs btn-ghost" disabled>
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2"/>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+              </svg>
+              <span class="copy-text">复制日志</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="console-box">
+          <pre id="log-console" class="console-pre is-empty" tabindex="0" aria-label="任务实时日志">在左侧任务队列中选择一项，实时终端将在此输出 BBDownNext 与 FFmpeg 日志。</pre>
+        </div>
+      </section>
+
+      <section class="pane" aria-labelledby="probe-title">
+        <div class="section-head">
+          <div class="section-title-group">
+            <h2 id="probe-title" class="section-title">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M9 11l3 3L22 4"/>
+                <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>
+              </svg>
+              验片结果
+            </h2>
+            <span id="probe-job-id" class="section-sub"></span>
+          </div>
+          <span class="section-sub">ffprobe 音画双流校验</span>
+        </div>
+
+        <div class="probe-body">
+          <div id="probe-summary" class="probe-summary" role="status" hidden></div>
+          <div id="probe-results"></div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="app-footer">
+    <span>归档路径：<span class="mono">downloads/videos/</span> · <span class="mono">downloads/danmaku/</span> · <span class="mono">downloads/subtitles/</span></span>
+    <span>登录凭据仅检查文件是否存在，不读取、不打印、不回传内容；请勿外传 BBDown.data。</span>
+  </footer>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

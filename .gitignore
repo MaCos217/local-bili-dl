@@ -1,0 +1,25 @@
+# Runtime output and state
+/downloads/
+/logs/
+
+# Local BBDown configuration and every possible credential artifact
+BBDown.config
+BBDown.data
+BBDown.data.*
+qrcode.png
+*.cookie*
+*.token*
+*credential*
+
+# Local binary / install leftovers
+/BBDown.exe
+/tools/
+
+# Editor / OS / dependency noise
+node_modules/
+__pycache__/
+*.pyc
+Thumbs.db
+desktop.ini
+*.log
+.DS_Store

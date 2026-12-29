@@ -1,0 +1,168 @@
+# BBDownNext 2.3.3 real help output (captured in Ubuntu 26.04.1 LTS / WSL2)
+# Source: $HOME/.local/bin/BBDown (official BBDown-linux-x64 release)
+# Captured: 2026-12-28, LANG=C.UTF-8, NO_COLOR=1
+# Local paths redacted: the original user home directory is shown as $HOME.
+
+$ $HOME/.local/bin/BBDown --version
+BBDown Next v2.3.3
+
+2.3.3+c1dfec8b43ca834b68d7e7c50f37af1ceb40d495
+
+$ $HOME/.local/bin/BBDown --help
+BBDown Next v2.3.3
+
+Description:
+  BBDown 是一个哔哩哔哩视频下载 / 解析命令行工具。
+
+Usage:
+  BBDown <url> [command] [options] [[--] <additional arguments>...]]
+
+Arguments:
+  <url>  视频地址 或 av|bv|ep|ss，也可传直播间地址进行录制
+
+Options:
+  -a, --api <app|intl|tv|web>                    使用指定 API 解析通道：web / tv / app / intl，默认 web，忽略大小写 [default: Web]
+  --host <host>                                  指定 BiliPlus host。
+                                                 使用 BiliPlus 需要 access_token，无需 cookie。
+                                                 解析服务器能够获取你账号的大部分权限，请谨慎使用！ [default: api.bilibili.com]
+  --ep-host <ep-host>                            指定 BiliPlus EP host。
+                                                 用于代理 api.bilibili.com/pgc/view/web/season
+                                                 大部分解析服务器不支持代理该接口 [default: api.bilibili.com]
+  --tv-host <tv-host>                            自定义 TV 端接口请求 Host [default: api.snm0516.aisee.tv]
+  --area <area>                                  （hk|tw|th）使用 BiliPlus 时指定 BiliPlus area
+  -e, --encoding-priority <encoding-priority>    视频及音频编码的选择优先级，用逗号分隔。
+                                                 例：hevc,av1,avc,flac,eac3,m4a
+  -q, --dfn-priority <dfn-priority>              画质优先级，用逗号分隔。
+                                                 例：8K 超高清, 1080P 高码率, HDR 真彩, 杜比视界
+  -aq, --audio-quality <audio-quality>           音频音质优先级，用逗号分隔。
+                                                 例：杜比全景声, Hi-Res 无损, 192K
+                                                 也支持音质 id，例：30250, 30251, 30280
+  -va, --video-ascending                         视频升序（最小体积优先）
+  -aa, --audio-ascending                         音频升序（最小体积优先）
+  -iaq, --interactive-quality                    交互式选择清晰度
+  -hs, --hide-streams                            不要显示所有可用音视频流
+  -i, --info-only                                仅解析而不进行下载
+  --all                                          展示所有分 P 标题
+  -g, --get <get>                                设置下载内容，内容字符：
+                                                   a：音频
+                                                   v：视频
+                                                   c：独立封面文件
+                                                   d：弹幕
+                                                   D：全部弹幕（逐段拉取，条数远多于 d）
+                                                   s：字幕
+                                                   S：AI 字幕
+                                                   o：评论
+                                                   O：全部评论（含楼中楼全部回复）
+                                                   C：封面嵌入
+                                                   m：嵌入元数据
+                                                   A：专栏 - Markdown 文件
+                                                   i：专栏 - 图片
+                                                   M：专栏 - YAML Frontmatter
+                                                 多个字符连写，如 sS；也可重复选项
+                                                 用 --with 追加、--without 移除 [default: avmsSCiAM]
+  -w, --with <with>                              在 --get 基础上追加下载内容
+  -W, --without <without>                        在 --get 与 --with 基础上移除下载内容
+  -ddf, --danmaku-formats <danmaku-formats>      指定需下载的弹幕格式，逗号分隔 [default: xml,ass]
+  -cn, --comments-count <comments-count>         下载评论区前 N 条评论，默认 0（不下载）
+  -cs, --comments-sort <comments-sort>           评论排序：hot（热度）或 time（最新） [default: hot]
+  -cf, --comments-formats <comments-formats>     指定需导出的评论格式，逗号分隔 [default: json,txt]
+  -m, --mux <mkv|mp4box|mpeg4|none>              none 不混流
+                                                 mpeg4 使用 FFmpeg 混流为 MP4
+                                                 mp4box 使用 MP4Box 混流
+                                                 mkv 使用 FFmpeg 混流为 Matroska
+                                                 （视频扩展名 .mp4/.mkv / 纯音频扩展名 .m4a/.mka）
+                                                 忽略大小写 [default: Mpeg4]
+  --post-process <post-process>                  指定外部后处理进程（可执行文件路径）。
+                                                 下载完成后带特殊标记的轨道文件会交给该进程处理，成功产物替换原文件参与混流；
+                                                 进程不可用或处理失败时静默保留原文件。处理方自行获取所需信息，本程序不感知处理内容。
+  -P, --allow-preview                            允许下载充电专属视频的试看片段，输出文件名带 [试看] 前缀
+  -L, --lang <lang>                              设置混流的音频语言（代码），如 chi, jpn 等
+  -lq, --live-quality <live-quality>             直播录制清晰度：10000 原画、400 蓝光、250 超清、150 高清、80 流畅；
+                                                 未登录时服务端通常只给到 250 [default: 10000]
+  -aria2, --aria2c                               调用 aria2c 进行下载（你需要自行准备可执行文件）
+  --aria2c-args <aria2c-args>                    调用 aria2c 的附加参数（含空格的参数用引号包裹）。
+                                                 默认参数包含 "-x16 -s16 -j16 -k 5M"
+  -st, --single-thread                           使用单线程下载，用于不支持 Range 的服务器。
+  --delay-per-page <delay-per-page>              设置下载合集分 P 之间的下载间隔时间（单位：秒） [default: 0]
+  --max-retry <max-retry>                        每个下载项（字幕 / 封面 / 弹幕 / 音视频 / 混流等）在首次尝试之外的额外重试次数，默认 3。
+                                                 非必要项（字幕 / 封面 / 弹幕 / 背景配音 / 角色配音）重试耗尽仅跳过该项；
+                                                 音视频或混流重试耗尽则该分 P 失败。 [default: 3]
+  --upos-host <upos-host>                        自定义 upos 服务器
+  --no-force-host                                不强制替换下载服务器 host
+  --allow-pcdn                                   不替换 PCDN 域名，仅在正常情况与 --upos-host 均无法下载时使用
+  --no-force-http                                下载音视频时避免降级为 HTTP
+  -C, --cookie <cookie>                          设置字符串 cookie 用以下载网页接口的会员内容
+  -token, --access-token <access-token>          设置 access_token 用以下载 TV/APP 接口的会员内容
+  -ua, --user-agent <user-agent>                 指定 user-agent，否则使用随机 user-agent
+  -F, --file-pattern <file-pattern>              使用内置变量自定义单 P 存储文件名：
+                                                 <videoTitle>：视频主标题
+                                                 <pageNumber>：分 P 序号，不补零
+                                                 <pageNumberWithZero>：分 P 序号，按总 P 数位数补零
+                                                 <pageTitle>：分 P 标题
+                                                 <bvid>：视频 BV 号
+                                                 <aid>：视频 aid
+                                                 <cid>：视频 cid
+                                                 <dfn>：所选清晰度名称，如 1080P 高清
+                                                 <res>：所选分辨率，如 1920x1080
+                                                 <fps>：所选帧率
+                                                 <videoCodecs>：所选视频编码，如 HEVC
+                                                 <videoBandwidth>：所选视频码率（bps）
+                                                 <audioCodecs>：所选音频编码，如 M4A
+                                                 <audioBandwidth>：所选音频码率（bps）
+                                                 <ownerName>：UP 主名称
+                                                 <ownerMid>：UP 主 mid
+                                                 <publishDate>：收藏夹 / 番剧 / 合集发布时间，默认 yyyy-MM-dd_HH-mm-ss，可写 <publishDate:格式> 自定义
+                                                 <videoDate>：视频发布时间（分 P 视频发布时间与 <publishDate> 相同），自定义格式同上
+                                                 <apiType>：API 类型（WEB / TV / APP / INTL） [default: <videoTitle>]
+  -M, --multi-file-pattern <multi-file-pattern>  使用内置变量自定义多 P 存储文件名，变量同 --file-pattern [default: <videoTitle>/[P<pageNumberWithZero>]<pageTitle>]
+  -p, --pages <pages>                            选择分 P。
+                                                   all              全部
+                                                   8                单集
+                                                   1,2,5            逗号列表
+                                                   3-5              闭区间（含两端：3,4,5）；3-3 仅第 3 集
+                                                   16-              开区间，到末集
+                                                   -22              开区间，从首集到 22
+                                                   1,6-10,15-latest 混合形式
+                                                   latest / new     最后一集（最新一集）
+                                                   last / LAST      倒数第二集
+                                                 关键字大小写不敏感；越界数字自动夹紧到有效边界；非法项忽略并提醒。
+  -iap, --interactive-pages                      逐集确认是否下载：[y] 要，[n] 不要，[a] 剩余全部要，[q] 剩余全部不要，回车=不要
+  -cwd, --work-dir <work-dir>                    设置下载输出目录
+  --ffmpeg-path <ffmpeg-path>                    设置 FFmpeg 的路径
+  --mp4box-path <mp4box-path>                    设置 MP4Box 的路径
+  --aria2c-path <aria2c-path>                    设置 aria2c 的路径
+  --save-records                                 将下载过的视频记录到本地文件中，用于后续跳过下载同个视频
+  --stop-on-error                                遇到分 P 下载失败时立即停止，而不是继续下载其余分 P。
+                                                 默认继续，并在末尾汇总失败的分 P 后非零退出。
+  -c, --config <config>                          读取指定的 BBDown 本地配置文件
+  -D, --debug                                    输出调试日志
+  -?, -h, --help                                 Show help and usage information
+  --version                                      Show version information
+
+Commands:
+  login  登录账号（默认 WEB，加 --tv 登录 TV，加 --app 登录 APP）；status 查看当前登录状态，refresh 续期 WEB Cookie
+  serve  以服务器模式运行；选项可由 BBDOWN_ 前缀的环境变量提供，命令行优先
+
+Additional Arguments:
+  Arguments passed to the application that is being run.
+
+$ $HOME/.local/bin/BBDown login --help
+BBDown Next v2.3.3
+
+Description:
+  登录账号（默认 WEB，加 --tv 登录 TV，加 --app 登录 APP）；status 查看当前登录状态，refresh 续期 WEB Cookie
+
+Usage:
+  BBDown <url> login [command] [options]
+
+Arguments:
+  <url>  视频地址 或 av|bv|ep|ss，也可传直播间地址进行录制
+
+Options:
+  --tv            登录 TV 账号（默认登录 WEB 账号）
+  --app           登录 APP 账号（默认登录 WEB 账号）
+  -?, -h, --help  Show help and usage information
+
+Commands:
+  status   输出 WEB / TV / APP 三个通道的当前登录状态
+  refresh  用本地 refresh_token 续期 WEB Cookie

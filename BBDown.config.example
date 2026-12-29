@@ -1,0 +1,19 @@
+# BBDownNext 2.3.3 default profile for local-bili-dl.
+# One option per line; '#' comments and blank lines are ignored.
+# Names and comma/space syntax were verified against the real
+# BBDown Next v2.3.3 --help output in Ubuntu 26.04 / WSL2.
+
+# Picture quality, highest first: Dolby Vision -> HDR -> 8K -> 4K -> 1080P high frame rate -> 1080P high bitrate.
+--dfn-priority 杜比视界, HDR 真彩, 8K 超高清, 4K 超清, 1080P 高帧率, 1080P 高码率
+
+# Video codec order for Arc B390 hardware decode: HEVC -> AV1 -> AVC.
+--encoding-priority hevc,av1,avc
+
+# Audio quality order: Dolby Atmos -> Dolby Audio -> Hi-Res lossless -> 192K -> 132K -> 64K.
+--audio-quality 杜比全景声, 杜比音效, Hi-Res 无损, 192K, 132K, 64K
+
+# Default content: audio + video only. Per-task --with adds danmaku/subtitle; --get is NOT repeated on the command line.
+--get av
+
+# Always merge A/V with FFmpeg into MP4; --mux is NOT repeated on the command line.
+--mux mpeg4
